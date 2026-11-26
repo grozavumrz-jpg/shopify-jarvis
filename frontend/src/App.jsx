@@ -672,6 +672,17 @@ export default function App() {
   const [runningGeo, setRunningGeo] = useState(false)
   const [generatingCampaign, setGeneratingCampaign] = useState(false)
 
+  // Autonomous Brain State (Proactive Agent, Memory, Outcomes, Weekly Briefing)
+  const [weeklyBriefing, setWeeklyBriefing] = useState(null)
+  const [generatingWeekly, setGeneratingWeekly] = useState(false)
+  const [jarvisMemories, setJarvisMemories] = useState([])
+  const [memoryInput, setMemoryInput] = useState('')
+  const [memoryCategory, setMemoryCategory] = useState('preference')
+  const [agentOutcomes, setAgentOutcomes] = useState({ outcomes: [], pending_measurement_count: 0 })
+  const [runningProactive, setRunningProactive] = useState(false)
+  const [measuringOutcomes, setMeasuringOutcomes] = useState(false)
+  const [rejectReasons, setRejectReasons] = useState({})
+
   // Delivery & Email Gateway State
   const [deliverySettings, setDeliverySettings] = useState({
     email_provider: 'resend',
@@ -1231,11 +1242,120 @@ export default function App() {
     }
   }
 
+  const loadAutonomousBrain = async () => {
+    try {
+      const [wbRes, memRes, outRes] = await Promise.all([
+        api(`/api/briefing/weekly?${qShop}`),
+        api(`/api/agent/memory?${qShop}`),
+        api(`/api/agent/outcomes?${qShop}`),
+      ])
+      if (wbRes.ok) setWeeklyBriefing((await readJson(wbRes)).latest || null)
+      if (memRes.ok) setJarvisMemories(asArray((await readJson(memRes)).memories))
+      if (outRes.ok) setAgentOutcomes(await readJson(outRes))
+      await loadAgentJournal()
+      return true
+    } catch (e) {
+      console.error('Autonomous brain load failed', e)
+      return false
+    }
+  }
+
+  const handleRunProactiveScan = async () => {
+    if (runningProactive) return
+    setRunningProactive(true)
+    try {
+      const res = await apiPost('/api/agent/proactive-scan', { shop })
+      const data = await readJson(res)
+      if (res.ok) {
+        await loadAgentJournal()
+        showToast(data.created_count > 0
+          ? `🤖 Jarvis a găsit ${data.created_count} propuneri noi (așteaptă aprobarea ta)!`
+          : '✅ Scanare completă — nu sunt oportunități noi urgente azi.')
+      } else {
+        showToast('⚠️ Scanare proactivă: ' + errorText(data, res))
+      }
+    } catch (e) {
+      showToast('⚠️ ' + e.message)
+    } finally {
+      setRunningProactive(false)
+    }
+  }
+
+  const handleAddMemory = async () => {
+    const content = memoryInput.trim()
+    if (!content) return
+    try {
+      const res = await apiPost('/api/agent/memory', { shop, category: memoryCategory, content })
+      const data = await readJson(res)
+      if (res.ok && data.memory) {
+        setMemoryInput('')
+        setJarvisMemories((prev) => [data.memory, ...prev.filter((m) => m.id !== data.memory.id)])
+        showToast('🧠 Preferință salvată în memoria lui Jarvis!')
+      } else {
+        showToast('⚠️ Eroare memorie: ' + errorText(data, res))
+      }
+    } catch (e) {
+      showToast('⚠️ ' + e.message)
+    }
+  }
+
+  const handleDeleteMemory = async (memoryId) => {
+    try {
+      const res = await api(`/api/agent/memory/${encodeURIComponent(memoryId)}?${qShop}`, { method: 'DELETE' })
+      if (res.ok) {
+        setJarvisMemories((prev) => prev.filter((m) => m.id !== memoryId))
+        showToast('🗑️ Eliminat din memorie.')
+      }
+    } catch (e) {
+      showToast('⚠️ ' + e.message)
+    }
+  }
+
+  const handleMeasureOutcomes = async () => {
+    if (measuringOutcomes) return
+    setMeasuringOutcomes(true)
+    try {
+      const res = await apiPost('/api/agent/outcomes/measure', { shop })
+      const data = await readJson(res)
+      if (res.ok) {
+        await loadAutonomousBrain()
+        showToast(`📏 Evaluare completă: ${data.newly_measured || 0} noi, ${data.total_measured || 0} total măsurate.`)
+      } else {
+        showToast('⚠️ Măsurare: ' + errorText(data, res))
+      }
+    } catch (e) {
+      showToast('⚠️ ' + e.message)
+    } finally {
+      setMeasuringOutcomes(false)
+    }
+  }
+
+  const handleGenerateWeeklyBriefing = async () => {
+    if (generatingWeekly) return
+    setGeneratingWeekly(true)
+    try {
+      const res = await apiPost('/api/briefing/weekly/generate', { shop })
+      const data = await readJson(res)
+      if (res.ok && data.latest) {
+        setWeeklyBriefing(data.latest)
+        showToast('📅 Raportul Săptămânal de Luni a fost actualizat!')
+      } else {
+        showToast('⚠️ Raport săptămânal: ' + errorText(data, res))
+      }
+    } catch (e) {
+      showToast('⚠️ ' + e.message)
+    } finally {
+      setGeneratingWeekly(false)
+    }
+  }
+
   // Load only what the visible tab / subtab needs
   useEffect(() => {
     if (activeTab === 'radar') {
       if (activeRadarSubtab === 'google-analytics') {
         ensureLoaded('googleAnalytics', loadGoogleAnalytics)
+      } else if (activeRadarSubtab === 'autonomous-brain') {
+        ensureLoaded('autonomousBrain', loadAutonomousBrain)
       } else if (activeRadarSubtab === 'visibility') {
         ensureLoaded('visibility', loadVisibility)
       } else if (activeRadarSubtab === 'campaign-studio') {
@@ -1608,10 +1728,16 @@ export default function App() {
     if (!action || !action.id || agentBusy) return
     setAgentBusy(action.id)
     try {
-      const res = await apiPost(`/api/agent/actions/${encodeURIComponent(action.id)}/${verb}`, { shop })
+      const payload = verb === 'reject' && rejectReasons[action.id]
+        ? { shop, reason: rejectReasons[action.id] }
+        : { shop }
+      const res = await apiPost(`/api/agent/actions/${encodeURIComponent(action.id)}/${verb}`, payload)
       const data = await readJson(res)
       if (!res.ok) throw new Error(errorText(data, res))
       replaceAgentAction(data.action)
+      if (verb === 'reject') {
+        setRejectReasons((prev) => { const cp = { ...prev }; delete cp[action.id]; return cp })
+      }
     } catch (e) {
       replaceAgentAction({ ...action, error: `${lang === 'ro' ? 'Nu a mers' : 'Failed'}: ${e.message}` })
     } finally {
@@ -1666,13 +1792,30 @@ export default function App() {
         ))}
         {a.message && <div style={{ marginTop: '8px', color: '#e2e8f0', fontSize: '13px' }}>{a.message}</div>}
         {a.error && <div style={{ marginTop: '8px', color: '#f87171', fontSize: '13px' }}>{a.error}</div>}
+        {a.outcome && a.outcome.summary && (
+          <div style={{ marginTop: '8px', padding: '8px 10px', borderRadius: '8px', background: 'rgba(16,185,129,0.1)', border: '1px solid #065f46', fontSize: '12.5px', color: '#a7f3d0' }}>
+            📏 <strong>Rezultat la 14 zile ({a.outcome.verdict}):</strong> {a.outcome.summary}
+          </div>
+        )}
         <div style={{ display: 'flex', gap: '8px', marginTop: '10px', flexWrap: 'wrap', alignItems: 'center' }}>
           {a.can_approve && (
             <>
               <button style={btn('#10b981', '#022c22')} disabled={busy} onClick={() => handleAgentAction(a, 'approve')}>
                 {busy ? '⏳ Se face…' : '✅ Aprobă'}
               </button>
+              <input
+                type="text"
+                value={rejectReasons[a.id] || ''}
+                onChange={(e) => setRejectReasons((prev) => ({ ...prev, [a.id]: e.target.value }))}
+                placeholder="Motiv respingere (opțional — Jarvis reține)"
+                style={{ flex: 1, minWidth: '180px', padding: '7px 10px', borderRadius: '8px', border: '1px solid #334155', background: '#020617', color: '#e2e8f0', fontSize: '12.5px' }}
+              />
               <button style={btn('#334155', '#e2e8f0')} disabled={busy} onClick={() => handleAgentAction(a, 'reject')}>✖️ Respinge</button>
+              {a.mobile_approval_url && (
+                <button style={btn('#1e293b', '#fbbf24')} disabled={busy} onClick={() => handleCopy(a.mobile_approval_url, '📲 Link aprobare mobilă copiat!')}>
+                  📲 Link telefon
+                </button>
+              )}
             </>
           )}
           {a.can_undo && (
@@ -2197,6 +2340,12 @@ export default function App() {
                 📊 Trafic Real (GSC & GA4)
               </button>
               <button 
+                className={`subnav-pill ${activeRadarSubtab === 'autonomous-brain' ? 'active' : ''}`}
+                onClick={() => setActiveRadarSubtab('autonomous-brain')}
+              >
+                🧠 Creier Autonom & Raport Luni
+              </button>
+              <button 
                 className={`subnav-pill ${activeRadarSubtab === 'visibility' ? 'active' : ''}`}
                 onClick={() => setActiveRadarSubtab('visibility')}
               >
@@ -2465,6 +2614,143 @@ export default function App() {
                           <span style={{ color: '#d6d3d1' }}>{s.detail}</span>
                         </div>
                       ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Subtab 00: Autonomous Brain — Proactive Daily Agent, Long-Term Memory, Outcomes & Monday Briefing */}
+            {activeRadarSubtab === 'autonomous-brain' && (
+              <div className="radar-content-grid">
+                <div className="hud-card">
+                  <div className="card-title" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+                    <span>📅 Raport Săptămânal de Luni</span>
+                    <button className="calculate-btn" disabled={generatingWeekly} onClick={handleGenerateWeeklyBriefing}>
+                      {generatingWeekly ? '⏳ Se generează...' : '🔄 Generează Raportul Acum'}
+                    </button>
+                  </div>
+                  <p className="card-desc">
+                    În fiecare luni dimineață (07:00–12:00 Madrid), Jarvis pregătește singur rezumatul real al săptămânii: vânzări Shopify, trafic real Google, ce a câștigat în testele A/B, rezultate măsurate la 14 zile și top 3 propuneri de aprobat.
+                  </p>
+                  {weeklyBriefing ? (
+                    <div style={{ background: '#1c1917', border: '1px solid #78350f', borderRadius: '10px', padding: '14px', marginBottom: '18px' }}>
+                      <div style={{ fontSize: '15px', fontWeight: 700, color: '#fbbf24', marginBottom: '8px' }}>
+                        {weeklyBriefing.title}
+                      </div>
+                      {asArray(weeklyBriefing.summary_bullets).map((b, i) => (
+                        <div key={i} style={{ fontSize: '13.5px', color: '#f5f5f4', lineHeight: 1.55, marginBottom: '4px' }}>• {b}</div>
+                      ))}
+                      {asArray(weeklyBriefing.top_proposals).length > 0 && (
+                        <div style={{ marginTop: '10px', paddingTop: '10px', borderTop: '1px solid #44403c' }}>
+                          <div style={{ fontSize: '12px', fontWeight: 700, color: '#fbbf24', marginBottom: '6px' }}>PROPUNERI PRIORITARE</div>
+                          {asArray(weeklyBriefing.top_proposals).map((p, i) => (
+                            <div key={i} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', marginBottom: '6px', flexWrap: 'wrap' }}>
+                              <span style={{ fontSize: '13px', color: '#fef3c7' }}>{i + 1}. {p.title}</span>
+                              {p.approval_url && (
+                                <button className="test-btn" onClick={() => handleCopy(p.approval_url, '📲 Link aprobare mobilă copiat!')}>
+                                  📲 Copiază link telefon
+                                </button>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div style={{ fontSize: '13px', color: '#a8a29e', marginBottom: '18px' }}>
+                      Nu există încă un raport săptămânal salvat. Apasă butonul de mai sus pentru a-l genera acum.
+                    </div>
+                  )}
+
+                  <div className="card-title" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+                    <span>🤖 Agent Proactiv Zilnic (Propune, tu aprobi)</span>
+                    <button className="calculate-btn" disabled={runningProactive} onClick={handleRunProactiveScan}>
+                      {runningProactive ? '⏳ Scanez magazinul...' : '🤖 Scanează Oportunități Acum'}
+                    </button>
+                  </div>
+                  <p className="card-desc">
+                    Jarvis caută singur în fiecare zi descrieri prea scurte (lipsă AEO), pagini cu CTR mic în Google și produse fără colecție. Pregătește propunerile și trimite link pe telefon, dar nu schimbă nimic în Shopify fără aprobarea ta.
+                  </p>
+                  {asArray(agentJournal).filter((a) => a && a.can_approve).length > 0 ? (
+                    <div style={{ marginBottom: '18px' }}>
+                      {asArray(agentJournal).filter((a) => a && a.can_approve).slice(0, 6).map((a) => renderAgentAction(a))}
+                    </div>
+                  ) : (
+                    <div style={{ fontSize: '13px', color: '#a8a29e', marginBottom: '18px' }}>
+                      Nu ai propuneri în așteptare. Apasă „Scanează Oportunități Acum” ca Jarvis să caute îmbunătățiri reale.
+                    </div>
+                  )}
+
+                  <div className="card-title">🧠 Memorie pe Termen Lung</div>
+                  <p className="card-desc">
+                    Jarvis ține minte preferințele tale (ton, prețuri, reduceri) și propunerile respinse ca să nu repete aceleași greșeli.
+                  </p>
+                  <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '12px' }}>
+                    <select
+                      value={memoryCategory}
+                      onChange={(e) => setMemoryCategory(e.target.value)}
+                      style={{ padding: '10px', background: '#0c0a09', border: '1px solid #57534e', color: '#fef3c7', borderRadius: '8px', fontSize: '13px' }}
+                    >
+                      <option value="preference">Preferință</option>
+                      <option value="brand_note">Regulă brand</option>
+                      <option value="rejection">Nu propune</option>
+                    </select>
+                    <input
+                      type="text"
+                      value={memoryInput}
+                      onChange={(e) => setMemoryInput(e.target.value)}
+                      onKeyDown={(e) => e.key === 'Enter' && handleAddMemory()}
+                      placeholder="Ex: Nu propune reduceri peste 15% sau titluri cu emoji"
+                      style={{ flex: 1, minWidth: '220px', padding: '10px 14px', background: '#0c0a09', border: '1px solid #57534e', color: '#fef3c7', borderRadius: '8px', fontSize: '14px' }}
+                    />
+                    <button className="calculate-btn" disabled={!memoryInput.trim()} onClick={handleAddMemory}>
+                      ➕ Salvează
+                    </button>
+                  </div>
+                  {asArray(jarvisMemories).length > 0 ? (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginBottom: '18px' }}>
+                      {asArray(jarvisMemories).map((m) => (
+                        <div key={m.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', background: '#1c1917', border: '1px solid #44403c', borderRadius: '8px', padding: '10px 12px' }}>
+                          <div>
+                            <span style={{ fontSize: '11px', fontWeight: 700, textTransform: 'uppercase', color: m.category === 'rejection' ? '#fca5a5' : m.category === 'learning' ? '#6ee7b7' : '#fbbf24', marginRight: '8px' }}>
+                              [{m.category}]
+                            </span>
+                            <span style={{ fontSize: '13.5px', color: '#f5f5f4' }}>{m.content}</span>
+                          </div>
+                          <button className="test-btn" onClick={() => handleDeleteMemory(m.id)}>🗑️</button>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div style={{ fontSize: '13px', color: '#a8a29e', marginBottom: '18px' }}>
+                      Memoria este goală. Adaugă regulile tale sau respinge o propunere cu motiv și Jarvis va reține automat.
+                    </div>
+                  )}
+
+                  <div className="card-title" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+                    <span>📏 Măsurarea Rezultatelor (14 zile după aprobare)</span>
+                    <button className="calculate-btn" disabled={measuringOutcomes} onClick={handleMeasureOutcomes}>
+                      {measuringOutcomes ? '⏳ Evaluez...' : '📏 Măsoară Rezultatele Acum'}
+                    </button>
+                  </div>
+                  <p className="card-desc">
+                    La 14 zile după fiecare schimbare aprobată, Jarvis compară vânzările și click-urile Google înainte și după, ca să știi exact ce a funcționat. Acțiuni aprobate în așteptarea ferestrei de 14 zile: <strong>{agentOutcomes?.pending_measurement_count || 0}</strong>.
+                  </p>
+                  {asArray(agentOutcomes?.outcomes).length > 0 ? (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                      {asArray(agentOutcomes.outcomes).map((o, i) => (
+                        <div key={o.id || i} style={{ background: '#1c1917', border: '1px solid #44403c', borderRadius: '8px', padding: '10px 12px' }}>
+                          <div style={{ fontSize: '13.5px', fontWeight: 700, color: '#fef3c7' }}>{o.title}</div>
+                          <div style={{ fontSize: '13px', color: o.outcome?.verdict === 'improved' ? '#34d399' : o.outcome?.verdict === 'declined' ? '#f87171' : '#d6d3d1', marginTop: '3px' }}>
+                            {o.outcome?.summary}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div style={{ fontSize: '13px', color: '#a8a29e' }}>
+                      Încă nu există acțiuni cu 14 zile trecute de la aprobare.
                     </div>
                   )}
                 </div>

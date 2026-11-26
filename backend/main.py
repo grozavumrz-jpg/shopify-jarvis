@@ -5,7 +5,7 @@ import time
 import uuid
 import asyncio
 import html as html_lib
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import Optional, Dict, Any, List
 
 from fastapi import FastAPI, Request, HTTPException, Query, Depends
@@ -39,6 +39,7 @@ from growth_studio import build_competitor_radar, generate_campaign_studio
 import experiments
 import market_intel
 import visibility_engine as vis
+import autonomous_brain as brain
 import compliance_guard
 from compliance_guard import (is_quiet_hours, can_dispatch_to_customer, log_customer_dispatch,
                               ephemeral_db_blocks_marketing)
@@ -652,20 +653,50 @@ def _agent_error(e: Exception) -> HTTPException:
     return HTTPException(400, str(e)[:400])
 
 
+class AgentRejectRequest(BaseModel):
+    shop: Optional[str] = None
+    reason: Optional[str] = None
+
+
+class MemoryCreateRequest(BaseModel):
+    shop: Optional[str] = None
+    category: Optional[str] = "preference"
+    content: str
+
+
+async def _fetch_recent_orders_for_outcomes(shop: str, days: int = 45) -> Optional[List[Dict[str, Any]]]:
+    try:
+        record = db.get_shop(shop)
+        token = (record or {}).get("access_token", "")
+        if not has_real_token(token):
+            return None
+        client = ShopifyClient(shop, token)
+        since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+        return await client.get_orders(status="any", created_at_min=since, limit=250)
+    except Exception:
+        return None
+
+
 @app.post("/api/agent/actions/{action_id}/approve")
 async def agent_approve(action_id: str, req: ShopOnlyRequest, auth: AuthContext = Depends(require_auth)):
     shop = resolve_shop(auth, req.shop)
     try:
-        return {"action": await agent_mod.approve_action(_agent_toolbox(shop), shop, action_id)}
+        rec = db.get_agent_action(shop, action_id)
+        baseline = None
+        if rec and rec.get("status") == "proposed":
+            orders = await _fetch_recent_orders_for_outcomes(shop, days=21)
+            gsc = await _gsc_for_visibility()
+            baseline = brain.capture_action_baseline(rec, orders=orders, gsc_report=gsc)
+        return {"action": await agent_mod.approve_action(_agent_toolbox(shop), shop, action_id, baseline_metrics=baseline)}
     except agent_tools.AgentError as e:
         raise _agent_error(e)
 
 
 @app.post("/api/agent/actions/{action_id}/reject")
-async def agent_reject(action_id: str, req: ShopOnlyRequest, auth: AuthContext = Depends(require_auth)):
+async def agent_reject(action_id: str, req: AgentRejectRequest, auth: AuthContext = Depends(require_auth)):
     shop = resolve_shop(auth, req.shop)
     try:
-        return {"action": await agent_mod.reject_action(shop, action_id)}
+        return {"action": await agent_mod.reject_action(shop, action_id, reason=req.reason)}
     except agent_tools.AgentError as e:
         raise _agent_error(e)
 
@@ -685,10 +716,179 @@ async def agent_actions(shop: Optional[str] = Query(None), limit: int = Query(30
     shop = resolve_shop(auth, shop)
     try:
         rows = db.list_agent_actions(shop, limit=limit)
+        if any(r.get("status") == "executing" for r in rows):
+            try:
+                await agent_mod.recover_stuck_executing(_agent_toolbox(shop), shop)
+                rows = db.list_agent_actions(shop, limit=limit)
+            except Exception as e:
+                print(f"[Agent] stuck-executing recovery warning: {e}")
     except Exception as e:
         print(f"[Agent] journal read failed: {e}")
         rows = []
-    return {"actions": [agent_mod.public_action(r) for r in rows]}
+    out = []
+    for r in rows:
+        pub = agent_mod.public_action(r)
+        if pub.get("can_approve"):
+            pub["mobile_approval_url"] = brain.create_mobile_approval_url(shop, pub["id"], APP_URL)
+        out.append(pub)
+    return {"actions": out}
+
+
+@app.post("/api/agent/proactive-scan")
+async def trigger_proactive_scan(req: ShopOnlyRequest, auth: AuthContext = Depends(require_auth)):
+    """Upgrade 1: On-demand proactive scan. ONLY creates approval-gated proposals; never auto-writes."""
+    shop = resolve_shop(auth, req.shop)
+    products, err = await load_feed_products(shop)
+    if products is None:
+        raise HTTPException(503, err or "shopify_products_unavailable")
+    gsc = await _gsc_for_visibility()
+    settings = None
+    try:
+        settings = db.get_shop_settings(shop)
+    except Exception:
+        settings = None
+    res = await brain.run_proactive_scan(
+        toolbox=_agent_toolbox(shop),
+        shop=shop,
+        products=products,
+        gsc_report=gsc,
+        ai_advisor=ai,
+        mobile_notifier=mobile_notifier,
+        shop_settings=settings,
+        app_url=APP_URL,
+    )
+    res["proposals"] = [agent_mod.public_action(p) for p in res.get("proposals") or []]
+    return res
+
+
+@app.get("/api/agent/memory")
+async def get_agent_memory(shop: Optional[str] = Query(None), auth: AuthContext = Depends(require_auth)):
+    shop = resolve_shop(auth, shop)
+    return {"memories": db.list_memories(shop, limit=50)}
+
+
+@app.post("/api/agent/memory")
+async def add_agent_memory(req: MemoryCreateRequest, auth: AuthContext = Depends(require_auth)):
+    shop = resolve_shop(auth, req.shop)
+    content = (req.content or "").strip()
+    if not content:
+        raise HTTPException(400, "empty_memory")
+    saved = db.save_memory(shop, req.category or "preference", content, source="owner")
+    return {"memory": saved}
+
+
+@app.delete("/api/agent/memory/{memory_id}")
+async def remove_agent_memory(memory_id: str, shop: Optional[str] = Query(None),
+                              auth: AuthContext = Depends(require_auth)):
+    shop = resolve_shop(auth, shop)
+    ok = db.delete_memory(shop, memory_id)
+    return {"ok": ok, "id": memory_id}
+
+
+@app.get("/api/agent/outcomes")
+async def get_agent_outcomes(shop: Optional[str] = Query(None), auth: AuthContext = Depends(require_auth)):
+    shop = resolve_shop(auth, shop)
+    rows = db.list_agent_actions(shop, limit=100)
+    measured = [
+        {"id": r["id"], "title": r.get("title"), "executed_at": r.get("executed_at"), "outcome": r["outcome"]}
+        for r in rows if r.get("status") == "executed" and isinstance(r.get("outcome"), dict)
+    ]
+    pending_count = sum(
+        1 for r in rows if r.get("status") == "executed" and not isinstance(r.get("outcome"), dict)
+    )
+    return {"outcomes": measured, "pending_measurement_count": pending_count}
+
+
+@app.post("/api/agent/outcomes/measure")
+async def trigger_outcome_measurement(req: ShopOnlyRequest, auth: AuthContext = Depends(require_auth)):
+    shop = resolve_shop(auth, req.shop)
+    orders = await _fetch_recent_orders_for_outcomes(shop, days=45)
+    gsc = await _gsc_for_visibility()
+    return brain.measure_action_outcomes(shop, orders=orders, gsc_report=gsc)
+
+
+@app.get("/api/briefing/weekly")
+async def get_weekly_briefing(shop: Optional[str] = Query(None), auth: AuthContext = Depends(require_auth)):
+    shop = resolve_shop(auth, shop)
+    latest = db.get_latest_weekly_briefing(shop)
+    history = db.list_weekly_briefings(shop, limit=6)
+    return {"latest": latest, "history": history}
+
+
+@app.post("/api/briefing/weekly/generate")
+async def generate_weekly_briefing_now(req: ShopOnlyRequest, auth: AuthContext = Depends(require_auth)):
+    shop = resolve_shop(auth, req.shop)
+    record = get_shop_or_404(shop)
+    snapshot = await get_resilient_store_snapshot(shop, record.get("access_token", ""), record.get("shop_name", ""))
+    traffic = None
+    if google_traffic.is_configured():
+        try:
+            traffic = await google_traffic.get_combined_report(days=28, force_refresh=False)
+        except Exception:
+            traffic = None
+    ab = experiments.learning_report(shop)
+    report = brain.build_monday_briefing(
+        shop=shop, snapshot=snapshot, traffic_report=traffic, ab_report=ab, app_url=APP_URL
+    )
+    return {"latest": report}
+
+
+@app.get("/m/approve/{action_id}", response_class=HTMLResponse)
+async def mobile_approval_view(action_id: str, t: str = Query("")):
+    """Upgrade 4: Signed mobile review page (GET never mutates state — safe from link-preview bots)."""
+    verified = brain.verify_mobile_token(t, expected_action_id=action_id)
+    if not verified:
+        return HTMLResponse(
+            "<html><body style='background:#09090b;color:#fca5a5;font-family:sans-serif;padding:24px'>"
+            "<h2>Link invalid sau expirat</h2><p>Linkurile de aprobare mobilă expiră după 24 de ore. Deschide Jarvis din Shopify Admin.</p></body></html>",
+            status_code=403,
+        )
+    rec = db.get_agent_action(verified["shop"], action_id)
+    if not rec:
+        return HTMLResponse(
+            "<html><body style='background:#09090b;color:#fca5a5;font-family:sans-serif;padding:24px'>"
+            "<h2>Propunerea nu a fost găsită</h2></body></html>",
+            status_code=404,
+        )
+    return HTMLResponse(brain.render_mobile_approval_page(agent_mod.public_action(rec), t))
+
+
+@app.post("/m/approve/{action_id}", response_class=HTMLResponse)
+async def mobile_approval_submit(action_id: str, request: Request):
+    """Upgrade 4: Execute mobile approve/reject after verifying HMAC token."""
+    form = await request.form()
+    t = str(form.get("t") or "").strip()
+    decision = str(form.get("decision") or "").strip().lower()
+    reason = str(form.get("reason") or "").strip()
+    verified = brain.verify_mobile_token(t, expected_action_id=action_id)
+    if not verified:
+        return HTMLResponse(
+            "<html><body style='background:#09090b;color:#fca5a5;font-family:sans-serif;padding:24px'>"
+            "<h2>Link invalid sau expirat</h2></body></html>",
+            status_code=403,
+        )
+    shop = verified["shop"]
+    try:
+        if decision == "approve":
+            rec = db.get_agent_action(shop, action_id)
+            baseline = None
+            if rec and rec.get("status") == "proposed":
+                orders = await _fetch_recent_orders_for_outcomes(shop, days=21)
+                gsc = await _gsc_for_visibility()
+                baseline = brain.capture_action_baseline(rec, orders=orders, gsc_report=gsc)
+            pub = await agent_mod.approve_action(_agent_toolbox(shop), shop, action_id, baseline_metrics=baseline)
+            return HTMLResponse(brain.render_mobile_approval_page(pub, t, result_banner=pub.get("message") or "✅ Aprobat!"))
+        elif decision == "reject":
+            pub = await agent_mod.reject_action(shop, action_id, reason=reason or None)
+            return HTMLResponse(brain.render_mobile_approval_page(pub, t, result_banner=pub.get("message") or "✖️ Respins."))
+        else:
+            rec = db.get_agent_action(shop, action_id)
+            pub = agent_mod.public_action(rec) if rec else {"id": action_id, "status": "unknown"}
+            return HTMLResponse(brain.render_mobile_approval_page(pub, t, result_banner="Acțiune necunoscută.", is_error=True), status_code=400)
+    except Exception as e:
+        rec = db.get_agent_action(shop, action_id)
+        pub = agent_mod.public_action(rec) if rec else {"id": action_id, "status": "failed"}
+        return HTMLResponse(brain.render_mobile_approval_page(pub, t, result_banner=f"Eroare: {str(e)[:200]}", is_error=True), status_code=400)
 
 
 @app.get("/api/google/analytics")
@@ -788,8 +988,22 @@ async def build_and_store_market_report(shop: str, notify: bool = True) -> Dict[
         _MARKET_REPORT_RUNNING.pop(shop, None)
 
 
+_PROACTIVE_LAST_RUN: Dict[str, float] = {}
+_OUTCOME_LAST_RUN: Dict[str, float] = {}
+
+
 async def maybe_refresh_weekly_jobs(shop: str) -> None:
-    """Runs inside the autopilot loop: best sending hours (daily, GA4) and market report (weekly)."""
+    """Runs inside the autopilot loop: stuck-executing recovery, best hours, proactive daily agent,
+    14-day outcome measurement, weekly market report, and Monday executive briefing."""
+    # 1. Upgrade 6: Recover any agent action stuck in 'executing' (> 5 min) after a restart
+    try:
+        rows = db.list_agent_actions(shop, limit=25)
+        if any(r.get("status") == "executing" for r in rows):
+            await agent_mod.recover_stuck_executing(_agent_toolbox(shop), shop)
+    except Exception as e:
+        print(f"[ExecutingRecovery warning]: {e}")
+
+    # 2. Best sending hours (daily, GA4)
     computed_at = experiments.BEST_HOURS.get("computed_at") or 0
     if google_traffic.is_ga4_configured() and time.time() - computed_at >= 24 * 3600:
         try:
@@ -798,6 +1012,54 @@ async def maybe_refresh_weekly_jobs(shop: str) -> None:
                 experiments.set_best_hours(experiments.compute_best_hours(hours))
         except Exception as e:
             print(f"[BestHours warning]: {e}")
+
+    # 3. Upgrade 1: Proactive daily agent scan (once every 24h; ONLY proposes, NEVER writes)
+    if time.time() - float(_PROACTIVE_LAST_RUN.get(shop) or 0) >= 24 * 3600:
+        _PROACTIVE_LAST_RUN[shop] = time.time()
+        try:
+            products, _ = await load_feed_products(shop)
+            if products:
+                gsc = await _gsc_for_visibility()
+                settings = db.get_shop_settings(shop)
+                await brain.run_proactive_scan(
+                    toolbox=_agent_toolbox(shop), shop=shop, products=products,
+                    gsc_report=gsc, ai_advisor=ai, mobile_notifier=mobile_notifier,
+                    shop_settings=settings, app_url=APP_URL,
+                )
+        except Exception as e:
+            print(f"[ProactiveDaily warning]: {e}")
+
+    # 4. Upgrade 2: 14-day outcome measurement (once every 24h)
+    if time.time() - float(_OUTCOME_LAST_RUN.get(shop) or 0) >= 24 * 3600:
+        _OUTCOME_LAST_RUN[shop] = time.time()
+        try:
+            orders = await _fetch_recent_orders_for_outcomes(shop, days=45)
+            gsc = await _gsc_for_visibility()
+            brain.measure_action_outcomes(shop, orders=orders, gsc_report=gsc)
+        except Exception as e:
+            print(f"[OutcomeMeasure warning]: {e}")
+
+    # 5. Upgrade 5: Monday weekly executive briefing (Monday 07:00-12:00 Europe/Madrid, once per ISO week)
+    if brain.is_monday_briefing_window():
+        try:
+            latest_wb = db.get_latest_weekly_briefing(shop)
+            wk = brain.current_iso_week_key()
+            if not latest_wb or latest_wb.get("week_key") != wk:
+                record = db.get_shop(shop) or {}
+                snapshot = await get_resilient_store_snapshot(shop, record.get("access_token", ""), record.get("shop_name", ""))
+                traffic = await google_traffic.get_combined_report(days=28, force_refresh=False) if google_traffic.is_configured() else None
+                ab = experiments.learning_report(shop)
+                report = brain.build_monday_briefing(
+                    shop=shop, snapshot=snapshot, traffic_report=traffic, ab_report=ab, app_url=APP_URL
+                )
+                try:
+                    await mobile_notifier.notify_merchant("weekly_monday_briefing", report, db.get_shop_settings(shop))
+                except Exception as e:
+                    print(f"[MondayBriefing notify warning]: {e}")
+        except Exception as e:
+            print(f"[MondayBriefing warning]: {e}")
+
+    # 6. Weekly market report
     try:
         latest = db.get_latest_market_report(shop)
     except Exception:

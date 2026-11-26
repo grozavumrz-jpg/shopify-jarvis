@@ -88,8 +88,22 @@ READ_TOOLS = {
 }
 
 
-def system_instruction(shop_name: str, lang: str, store_text: str) -> str:
+def system_instruction(shop_name: str, lang: str, store_text: str,
+                       memories: Optional[List[Dict[str, Any]]] = None) -> str:
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    mem_block = ""
+    if memories:
+        lines = []
+        for m in memories[:20]:
+            cat = str(m.get("category") or "preference").upper()
+            txt = str(m.get("content") or "").strip()
+            if txt:
+                lines.append(f"- [{cat}] {txt}")
+        if lines:
+            mem_block = (
+                "\n\nOwner long-term memory & preferences (strictly respect these; never repeat rejected patterns):\n"
+                + "\n".join(lines)
+            )
     return f"""You are Jarvis, the store operator of {shop_name} (maisongrozavu.com), a premium streetwear brand founded in Spain. You work for the owner inside his Shopify admin. Today is {today}. Prices are in EUR.
 
 How you work:
@@ -104,7 +118,7 @@ How you work:
 - Reply in {LANG_NAMES.get(lang, 'Romanian')}, short and clear, with "•" bullets when useful, no markdown headers.
 
 Current store snapshot:
-{store_text}"""
+{store_text}{mem_block}"""
 
 
 def _trim(obj: Any) -> Dict[str, Any]:
@@ -118,15 +132,19 @@ def public_action(rec: Dict[str, Any]) -> Dict[str, Any]:
     """What the panel shows for one action (no raw before/after blobs)."""
     status = rec.get("status")
     expired = status == "proposed" and proposal_is_expired(rec)
-    return {
+    out = {
         "id": rec.get("id"), "action": rec.get("action"), "status": "expired" if expired else status,
         "title": rec.get("title"), "rows": rec.get("rows") or [], "warnings": rec.get("warnings") or [],
         "target": rec.get("target") or {}, "created_at": rec.get("created_at"),
         "executed_at": rec.get("executed_at"), "undone_at": rec.get("undone_at"),
         "message": rec.get("message"), "error": rec.get("error"),
+        "origin": rec.get("origin") or "chat",
+        "reject_reason": rec.get("reject_reason"),
+        "outcome": rec.get("outcome"),
         "can_approve": status == "proposed" and not expired,
         "can_undo": status == "executed",
     }
+    return out
 
 
 async def _dispatch(toolbox: AgentToolbox, shop: str, name: str, args: Dict[str, Any],
@@ -183,8 +201,12 @@ async def run_agent(ai: Any, toolbox: AgentToolbox, shop: str, shop_name: str, m
         contents[-1]["parts"][0]["text"] += "\n" + message
     else:
         contents.append({"role": "user", "parts": [{"text": message}]})
+    try:
+        memories = db.list_memories(shop, limit=25)
+    except Exception:
+        memories = []
     body_base = {
-        "systemInstruction": {"parts": [{"text": system_instruction(shop_name, lang, store_text)}]},
+        "systemInstruction": {"parts": [{"text": system_instruction(shop_name, lang, store_text, memories=memories)}]},
         "tools": [{"functionDeclarations": TOOL_DECLARATIONS}],
         "toolConfig": {"functionCallingConfig": {"mode": "AUTO"}},
         "generationConfig": {"temperature": 0.2, "maxOutputTokens": 4096},
@@ -247,7 +269,23 @@ def _stale(toolbox: AgentToolbox, rec: Dict[str, Any], current: Dict[str, Any]) 
     return current != rec["before"]
 
 
-async def approve_action(toolbox: AgentToolbox, shop: str, action_id: str) -> Dict[str, Any]:
+STUCK_EXECUTING_TTL_SECONDS = 300
+
+
+def _parse_iso_utc(val: Any) -> Optional[datetime]:
+    if not val:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(val).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except ValueError:
+        return None
+
+
+async def approve_action(toolbox: AgentToolbox, shop: str, action_id: str,
+                         baseline_metrics: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     async with _lock(action_id):
         rec = db.get_agent_action(shop, action_id)
         if not rec:
@@ -270,6 +308,9 @@ async def approve_action(toolbox: AgentToolbox, shop: str, action_id: str) -> Di
             db.save_agent_action(shop, rec)
             return public_action(rec)
         rec["status"] = "executing"
+        rec["executing_started_at"] = datetime.now(timezone.utc).isoformat()
+        if isinstance(baseline_metrics, dict) and baseline_metrics:
+            rec["baseline_metrics"] = baseline_metrics
         db.save_agent_action(shop, rec)
         try:
             rec["result"] = await toolbox.execute(rec)
@@ -294,15 +335,88 @@ async def approve_action(toolbox: AgentToolbox, shop: str, action_id: str) -> Di
         return public_action(rec)
 
 
-async def reject_action(shop: str, action_id: str) -> Dict[str, Any]:
+async def reject_action(shop: str, action_id: str, reason: Optional[str] = None) -> Dict[str, Any]:
     async with _lock(action_id):
         rec = db.get_agent_action(shop, action_id)
         if not rec:
             raise AgentError("Propunerea nu există.")
         if rec.get("status") == "proposed":
-            rec.update(status="rejected", message="Respinsă. Nu s-a schimbat nimic.")
+            clean_reason = " ".join(str(reason or "").split()).strip()[:240]
+            rec["status"] = "rejected"
+            if clean_reason:
+                rec["reject_reason"] = clean_reason
+                rec["message"] = f"Respinsă ({clean_reason}). Jarvis a reținut preferința ta."
+            else:
+                rec["message"] = "Respinsă. Nu s-a schimbat nimic."
             db.save_agent_action(shop, rec)
+            try:
+                title = str(rec.get("title") or rec.get("action") or "propunere")[:140]
+                mem_txt = (f"Respins: {title} — motiv: {clean_reason}" if clean_reason
+                           else f"Proprietarul a respins propunerea: {title}")
+                db.save_memory(shop, "rejection", mem_txt, source="agent_reject")
+            except Exception:
+                pass
         return public_action(rec)
+
+
+async def recover_stuck_executing(toolbox: AgentToolbox, shop: str,
+                                  stale_seconds: int = STUCK_EXECUTING_TTL_SECONDS) -> List[Dict[str, Any]]:
+    """
+    Upgrade 6: Safely recover any action left stuck in 'executing' (e.g. Render restart mid-apply).
+    Checks live Shopify state against 'after' and 'before' before deciding the true final status.
+    """
+    recovered: List[Dict[str, Any]] = []
+    try:
+        rows = db.list_agent_actions(shop, limit=50)
+    except Exception:
+        return recovered
+    now = datetime.now(timezone.utc)
+    for item in rows:
+        if item.get("status") != "executing":
+            continue
+        started = _parse_iso_utc(item.get("executing_started_at") or item.get("created_at"))
+        if started is not None and (now - started).total_seconds() < stale_seconds:
+            continue
+        action_id = str(item.get("id") or "")
+        if not action_id:
+            continue
+        async with _lock(action_id):
+            rec = db.get_agent_action(shop, action_id)
+            if not rec or rec.get("status") != "executing":
+                continue
+            try:
+                ok_after, _ = await toolbox.verify(rec, want_after=True)
+            except Exception:
+                ok_after = False
+            if ok_after:
+                rec["status"] = "executed"
+                rec["executed_at"] = rec.get("executed_at") or now.isoformat()
+                rec["verified"] = True
+                rec["error"] = None
+                rec["message"] = "✅ Recuperat automat după restart: schimbarea era deja aplicată în Shopify."
+                db.save_agent_action(shop, rec)
+                recovered.append(public_action(rec))
+                continue
+            try:
+                ok_before, _ = await toolbox.verify(rec, want_after=False)
+            except Exception:
+                ok_before = False
+            if ok_before:
+                if proposal_is_expired(rec):
+                    rec["status"] = "expired"
+                    rec["message"] = "⌛ Recuperat după restart: nu s-a aplicat nimic și propunerea a expirat."
+                else:
+                    rec["status"] = "proposed"
+                    rec["message"] = "⚠️ Recuperat automat după restart: serverul s-a oprit înainte de aplicare. O poți aproba din nou."
+                rec["error"] = None
+                db.save_agent_action(shop, rec)
+                recovered.append(public_action(rec))
+                continue
+            rec["status"] = "failed"
+            rec["error"] = "⚠️ Serverul s-a repornit în timpul execuției și starea din Shopify diferă parțial. Verifică produsul în Shopify."
+            db.save_agent_action(shop, rec)
+            recovered.append(public_action(rec))
+    return recovered
 
 
 async def undo_action(toolbox: AgentToolbox, shop: str, action_id: str) -> Dict[str, Any]:

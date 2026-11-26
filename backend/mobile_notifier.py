@@ -145,6 +145,38 @@ class MobileNotifier:
             lines.append("\nLinkurile și datele sunt în Jarvis → Radar.")
             return self._truncate("\n".join(lines), 3800)
 
+        elif event_type == "agent_proposal":
+            title = html.escape(self._truncate(data.get("title") or "Propunere nouă", 200))
+            approval_url = str(data.get("approval_url") or "").strip()
+            lines = [
+                "🤖 <b>Jarvis are o propunere nouă (așteaptă aprobarea ta)</b>\n",
+                f"🛠️ <b>{title}</b>",
+            ]
+            for r in (data.get("rows") or [])[:4]:
+                fld = html.escape(str(r.get("field") or ""))
+                aft = html.escape(self._truncate(str(r.get("after") or ""), 120))
+                lines.append(f"• <b>{fld}:</b> {aft}")
+            if approval_url:
+                lines.append(f"\n📲 <a href=\"{html.escape(approval_url)}\">Aprobă sau Respinge de pe telefon</a> (valabil 24h)")
+            return self._truncate("\n".join(lines), 3800)
+
+        elif event_type == "weekly_monday_briefing":
+            title = html.escape(str(data.get("title") or "Raport Săptămânal de Luni"))
+            lines = [f"📅 <b>{title}</b>\n"]
+            for b in (data.get("summary_bullets") or [])[:8]:
+                lines.append("• " + html.escape(self._truncate(str(b), 240)))
+            props = data.get("top_proposals") or []
+            if props:
+                lines.append("\n<b>Propuneri prioritare:</b>")
+                for p in props[:3]:
+                    ptitle = html.escape(self._truncate(str(p.get("title") or ""), 140))
+                    purl = str(p.get("approval_url") or "").strip()
+                    if purl:
+                        lines.append(f"• {ptitle} — <a href=\"{html.escape(purl)}\">Revizuiește</a>")
+                    else:
+                        lines.append(f"• {ptitle}")
+            return self._truncate("\n".join(lines), 3800)
+
         # Generic fallback
         return f"🔔 <b>Eveniment Jarvis: {html.escape(str(event_type))}</b>\n👤 Client: {c_name}"
 
@@ -254,6 +286,42 @@ class MobileNotifier:
                 "timestamp": now_iso,
                 "fields": [{"name": "Prețuri verificate", "value": f"{int(data.get('prices_verified') or 0)} din {int(data.get('prices_found') or 0)}", "inline": True}],
                 "footer": {"text": "Jarvis — linkurile sunt în Radar"},
+            }
+
+        elif event_type == "agent_proposal":
+            title = self._truncate(data.get("title") or "Propunere nouă", 240)
+            approval_url = str(data.get("approval_url") or "").strip()
+            fields = [
+                {"name": self._truncate(str(r.get("field") or "Schimbare"), 120),
+                 "value": self._truncate(str(r.get("after") or "—"), self.DISCORD_FIELD_VALUE_LIMIT),
+                 "inline": False}
+                for r in (data.get("rows") or [])[:4]
+            ]
+            if approval_url:
+                fields.append({"name": "Aprobare Mobilă (24h)", "value": f"[Aprobă sau Respinge]({approval_url})", "inline": False})
+            return {
+                "title": f"🤖 Propunere Jarvis: {title}",
+                "description": "Nimic nu se schimbă în Shopify până nu aprobi.",
+                "color": self.COLOR_EMERALD,
+                "timestamp": now_iso,
+                "fields": fields,
+                "footer": {"text": "Grozavu Jarvis Autonomous Agent"},
+            }
+
+        elif event_type == "weekly_monday_briefing":
+            body = "\n".join("• " + str(x) for x in (data.get("summary_bullets") or [])[:8]) or "—"
+            fields = []
+            for p in (data.get("top_proposals") or [])[:3]:
+                purl = str(p.get("approval_url") or "").strip()
+                val = f"[Aprobă / Respinge]({purl})" if purl else "Deschide Jarvis → Creier Autonom"
+                fields.append({"name": self._truncate(str(p.get("title") or "Propunere"), 120), "value": val, "inline": False})
+            return {
+                "title": f"📅 {data.get('title') or 'Raport Săptămânal de Luni'}",
+                "description": self._truncate(body, self.DISCORD_DESCRIPTION_LIMIT),
+                "color": self.COLOR_PURPLE,
+                "timestamp": now_iso,
+                "fields": fields,
+                "footer": {"text": "Grozavu Jarvis · Raport de Luni"},
             }
 
         # Fallback embed

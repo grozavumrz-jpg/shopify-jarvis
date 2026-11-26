@@ -15,6 +15,7 @@ Design rules (see CONTRACT.md):
 import os
 import re
 import json
+import uuid
 import hashlib
 import logging
 import sqlite3
@@ -350,6 +351,8 @@ SHOP_TABLES: List[Tuple[str, str]] = [
     ("market_reports", "shop_domain"),
     ("email_experiments", "shop_domain"),
     ("agent_actions", "shop_domain"),
+    ("jarvis_memory", "shop_domain"),
+    ("weekly_briefings", "shop_domain"),
     ("shops", "shop"),
 ]
 
@@ -605,6 +608,30 @@ def init_db():
 
                 CREATE INDEX IF NOT EXISTS idx_agent_actions_shop
                 ON agent_actions(shop_domain, created_at);
+
+                CREATE TABLE IF NOT EXISTS jarvis_memory (
+                    id TEXT PRIMARY KEY,
+                    shop_domain TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    source TEXT DEFAULT 'owner',
+                    active BOOLEAN DEFAULT TRUE,
+                    created_at TIMESTAMP DEFAULT NOW()
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_jarvis_memory_shop
+                ON jarvis_memory(shop_domain, active, created_at);
+
+                CREATE TABLE IF NOT EXISTS weekly_briefings (
+                    id TEXT PRIMARY KEY,
+                    shop_domain TEXT NOT NULL,
+                    week_key TEXT NOT NULL,
+                    created_at TIMESTAMP DEFAULT NOW(),
+                    report_json TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_weekly_briefings_shop
+                ON weekly_briefings(shop_domain, created_at);
             """)
 
             if not _is_sqlite_conn(conn):
@@ -2469,4 +2496,181 @@ def list_agent_actions(shop_domain: str, limit: int = 30) -> List[Dict[str, Any]
         d = _agent_row(r)
         if d:
             out.append(d)
+    return out
+
+
+# ── Long-term owner memory (preferences, rejections, outcome learnings) ──────
+
+_ALLOWED_MEMORY_CATEGORIES = {"preference", "rejection", "learning", "brand_note"}
+
+
+def save_memory(shop_domain: str, category: str, content: str, source: str = "owner",
+                memory_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Save one long-term memory entry for Jarvis (deduplicated by shop + content)."""
+    if not shop_domain:
+        return None
+    clean_content = " ".join(str(content or "").split()).strip()[:400]
+    if not clean_content:
+        return None
+    cat = str(category or "preference").strip().lower()
+    if cat not in _ALLOWED_MEMORY_CATEGORIES:
+        cat = "preference"
+    src = str(source or "owner").strip()[:40]
+    now = _utc_naive()
+    mid = str(memory_id or uuid.uuid4().hex)
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT id, category, content, source, created_at
+                FROM jarvis_memory
+                WHERE shop_domain = %s AND active = TRUE AND LOWER(content) = LOWER(%s)
+                LIMIT 1
+            """, (shop_domain, clean_content))
+            existing = cur.fetchone()
+            if existing:
+                if isinstance(existing, dict):
+                    return {
+                        "id": existing["id"], "category": existing["category"],
+                        "content": existing["content"], "source": existing["source"],
+                        "created_at": str(existing["created_at"]),
+                    }
+                return {
+                    "id": existing[0], "category": existing[1],
+                    "content": existing[2], "source": existing[3],
+                    "created_at": str(existing[4]),
+                }
+            cur.execute("""
+                INSERT INTO jarvis_memory(id, shop_domain, category, content, source, active, created_at)
+                VALUES(%s, %s, %s, %s, %s, TRUE, %s)
+                ON CONFLICT (id) DO UPDATE SET category = EXCLUDED.category,
+                    content = EXCLUDED.content, active = TRUE
+            """, (mid, shop_domain, cat, clean_content, src, now))
+            cur.execute("""
+                DELETE FROM jarvis_memory WHERE shop_domain = %s AND id NOT IN (
+                    SELECT id FROM jarvis_memory WHERE shop_domain = %s ORDER BY created_at DESC LIMIT 100
+                )
+            """, (shop_domain, shop_domain))
+        conn.commit()
+    return {"id": mid, "category": cat, "content": clean_content, "source": src,
+            "created_at": now.isoformat()}
+
+
+def list_memories(shop_domain: str, category: Optional[str] = None, limit: int = 40) -> List[Dict[str, Any]]:
+    """Return active long-term memories for a shop, newest first."""
+    if not shop_domain:
+        return []
+    limit = max(1, min(100, int(limit or 40)))
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            if category:
+                cur.execute("""
+                    SELECT id, category, content, source, created_at
+                    FROM jarvis_memory
+                    WHERE shop_domain = %s AND active = TRUE AND category = %s
+                    ORDER BY created_at DESC LIMIT %s
+                """, (shop_domain, str(category).strip().lower(), limit))
+            else:
+                cur.execute("""
+                    SELECT id, category, content, source, created_at
+                    FROM jarvis_memory
+                    WHERE shop_domain = %s AND active = TRUE
+                    ORDER BY created_at DESC LIMIT %s
+                """, (shop_domain, limit))
+            rows = cur.fetchall() or []
+    out: List[Dict[str, Any]] = []
+    for r in rows:
+        if isinstance(r, dict):
+            out.append({
+                "id": r["id"], "category": r["category"], "content": r["content"],
+                "source": r["source"], "created_at": str(r["created_at"]),
+            })
+        else:
+            out.append({
+                "id": r[0], "category": r[1], "content": r[2],
+                "source": r[3], "created_at": str(r[4]),
+            })
+    return out
+
+
+def delete_memory(shop_domain: str, memory_id: str) -> bool:
+    """Soft-delete (deactivate) a memory entry by id."""
+    if not shop_domain or not memory_id:
+        return False
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                UPDATE jarvis_memory SET active = FALSE
+                WHERE shop_domain = %s AND id = %s
+            """, (shop_domain, str(memory_id)))
+            changed = (cur.rowcount or 0) > 0
+        conn.commit()
+    return changed
+
+
+# ── Weekly Monday Executive Briefings ────────────────────────────────────────
+
+def save_weekly_briefing(shop_domain: str, week_key: str, report: Dict[str, Any]) -> bool:
+    """Persist a Monday weekly executive briefing (idempotent per shop + ISO week_key)."""
+    if not shop_domain or not week_key or not isinstance(report, dict):
+        return False
+    now = _utc_naive()
+    bid = f"{shop_domain}:{week_key}"
+    payload = json.dumps(report, ensure_ascii=False, default=str)
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                INSERT INTO weekly_briefings(id, shop_domain, week_key, created_at, report_json)
+                VALUES(%s, %s, %s, %s, %s)
+                ON CONFLICT (id) DO UPDATE SET created_at = EXCLUDED.created_at,
+                    report_json = EXCLUDED.report_json
+            """, (bid, shop_domain, str(week_key), now, payload))
+            cur.execute("""
+                DELETE FROM weekly_briefings WHERE shop_domain = %s AND id NOT IN (
+                    SELECT id FROM weekly_briefings WHERE shop_domain = %s ORDER BY created_at DESC LIMIT 26
+                )
+            """, (shop_domain, shop_domain))
+        conn.commit()
+    return True
+
+
+def get_latest_weekly_briefing(shop_domain: str) -> Optional[Dict[str, Any]]:
+    if not shop_domain:
+        return None
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT report_json FROM weekly_briefings
+                WHERE shop_domain = %s ORDER BY created_at DESC LIMIT 1
+            """, (shop_domain,))
+            row = cur.fetchone()
+    if not row:
+        return None
+    raw = row["report_json"] if isinstance(row, dict) else row[0]
+    try:
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def list_weekly_briefings(shop_domain: str, limit: int = 8) -> List[Dict[str, Any]]:
+    if not shop_domain:
+        return []
+    limit = max(1, min(26, int(limit or 8)))
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT report_json FROM weekly_briefings
+                WHERE shop_domain = %s ORDER BY created_at DESC LIMIT %s
+            """, (shop_domain, limit))
+            rows = cur.fetchall() or []
+    out: List[Dict[str, Any]] = []
+    for r in rows:
+        raw = r["report_json"] if isinstance(r, dict) else r[0]
+        try:
+            d = json.loads(raw)
+            if isinstance(d, dict):
+                out.append(d)
+        except (TypeError, ValueError):
+            pass
     return out
