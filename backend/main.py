@@ -40,6 +40,8 @@ import experiments
 import market_intel
 import visibility_engine as vis
 import autonomous_brain as brain
+import growth_radar
+import telegram_bot
 import compliance_guard
 from compliance_guard import (is_quiet_hours, can_dispatch_to_customer, log_customer_dispatch,
                               ephemeral_db_blocks_marketing)
@@ -255,6 +257,7 @@ async def health():
         "web_search_grounding_enabled": True,
         "gemini_configured": bool(len(ai._get_api_key()) >= 10),
         "gemini_search_key_configured": bool(len(ai._get_search_api_key()) >= 10),
+        "free_tier_search_guard": bool(len(ai._get_search_api_key()) < 10),
         # Public endpoint: only whether the last Gemini call failed, never the raw error text.
         "gemini_last_call_failed": bool(ai.last_gemini_error),
         "google_search_console_configured": google_traffic.is_gsc_configured(),
@@ -815,6 +818,203 @@ async def get_weekly_briefing(shop: Optional[str] = Query(None), auth: AuthConte
     return {"latest": latest, "history": history}
 
 
+class LeakProposeRequest(BaseModel):
+    shop: Optional[str] = None
+    product_id: str
+
+
+@app.get("/api/growth/conversion-leaks")
+async def get_conversion_leaks(shop: Optional[str] = Query(None), days: int = Query(28, ge=7, le=90),
+                               auth: AuthContext = Depends(require_auth)):
+    """100% Free Upgrade 1: Correlate GA4 /products/* traffic with real 30d Shopify orders."""
+    shop = resolve_shop(auth, shop)
+    products, err = await load_feed_products(shop)
+    if products is None:
+        raise HTTPException(503, err or "shopify_products_unavailable")
+    orders = await _fetch_recent_orders_for_outcomes(shop, days=30)
+    ga4_pages = await google_traffic.fetch_ga4_product_pages(days=days) if google_traffic.is_ga4_configured() else None
+    return growth_radar.build_conversion_leak_radar(products, orders=orders, ga4_product_pages=ga4_pages, currency=FEED_CURRENCY)
+
+
+@app.post("/api/growth/conversion-leaks/propose")
+async def propose_conversion_leak_fix(req: LeakProposeRequest, auth: AuthContext = Depends(require_auth)):
+    """Create one approval-gated AEO/SEO improvement proposal for a conversion-leak product."""
+    shop = resolve_shop(auth, req.shop)
+    products, err = await load_feed_products(shop)
+    if products is None:
+        raise HTTPException(503, err or "shopify_products_unavailable")
+    pid = growth_radar._legacy_id(req.product_id)
+    prod = next((p for p in products if growth_radar._legacy_id(p.get("id")) == pid), None)
+    if not prod:
+        raise HTTPException(404, "product_not_found")
+    gid = f"gid://shopify/Product/{pid}" if pid.isdigit() else str(prod.get("id"))
+    desc_html = brain._draft_aeo_description_html(prod)
+    title = str(prod.get("title") or "").strip()
+    seo_title = brain._truncate_clean(f"{title} | {BRAND_NAME} Streetwear", 65)
+    seo_desc = brain._truncate_clean(
+        f"Discover {title} by {BRAND_NAME} — Designed in Spain. Clean streetwear silhouette on {BRAND_DOMAIN}.", 155
+    )
+    try:
+        prop = await _agent_toolbox(shop).prepare(
+            "update_product",
+            {"product": gid, "description_html": desc_html, "seo_title": seo_title, "seo_description": seo_desc},
+        )
+    except agent_tools.AgentError as e:
+        raise _agent_error(e)
+    rec = {
+        "id": uuid.uuid4().hex, "shop": shop, "status": "proposed", "origin": "proactive:conversion_leak",
+        "action": prop["action"], "args": prop["args"], "before": prop["before"], "after": prop["after"],
+        "title": prop["title"], "rows": prop["rows"], "warnings": prop["warnings"], "target": prop["target"],
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    db.save_agent_action(shop, rec)
+    pub = agent_mod.public_action(rec)
+    pub["mobile_approval_url"] = brain.create_mobile_approval_url(shop, pub["id"], APP_URL)
+    return {"action": pub}
+
+
+@app.get("/api/growth/catalog-audit")
+async def get_catalog_audit(shop: Optional[str] = Query(None), auth: AuthContext = Depends(require_auth)):
+    """100% Free Upgrade 2: Full audit of active Shopify products + Google Merchant feed warnings."""
+    shop = resolve_shop(auth, shop)
+    products, err = await load_feed_products(shop)
+    if products is None:
+        raise HTTPException(503, err or "shopify_products_unavailable")
+    feed_val = None
+    try:
+        xml_content = build_google_merchant_xml(products, shop_domain=BRAND_DOMAIN, currency=FEED_CURRENCY)
+        feed_val = validate_google_merchant_feed(xml_content)
+    except Exception as e:
+        print(f"[CatalogAudit feed warning]: {e}")
+    return growth_radar.audit_catalog_health(products, feed_validation=feed_val, currency=FEED_CURRENCY)
+
+
+@app.get("/api/growth/content-plan")
+async def get_weekly_content_plan(shop: Optional[str] = Query(None), auth: AuthContext = Depends(require_auth)):
+    """100% Free Upgrade 5: Weekly TikTok/Reels + newsletter plan from real GSC, GA4, and catalog data."""
+    shop = resolve_shop(auth, shop)
+    products, err = await load_feed_products(shop)
+    if products is None:
+        raise HTTPException(503, err or "shopify_products_unavailable")
+    gsc = await _gsc_for_visibility()
+    ga4_pages = await google_traffic.fetch_ga4_product_pages(days=28) if google_traffic.is_ga4_configured() else None
+    return await growth_radar.build_weekly_content_plan(
+        products, gsc_report=gsc, ga4_product_pages=ga4_pages, ai_advisor=ai, currency=FEED_CURRENCY
+    )
+
+
+@app.get("/api/growth/free-trends")
+async def get_free_live_trends(shop: Optional[str] = Query(None), auth: AuthContext = Depends(require_auth)):
+    """100% Free Upgrade 6: Public Google Trends RSS (ES/RO) + Google Autocomplete Suggest."""
+    resolve_shop(auth, shop)
+    return await growth_radar.fetch_free_live_trends()
+
+
+@app.post("/api/telegram/setup-webhook")
+async def setup_telegram_webhook(req: ShopOnlyRequest, auth: AuthContext = Depends(require_auth)):
+    """100% Free Upgrade 4: Register Jarvis Telegram command webhook with HMAC secret_token."""
+    shop = resolve_shop(auth, req.shop)
+    settings = db.get_shop_settings(shop) or {}
+    bot_token = (settings.get("telegram_bot_token") or "").strip()
+    if not bot_token:
+        raise HTTPException(400, "Configurează mai întâi Telegram Bot Token în Setări → Notificări Mobile.")
+    return await telegram_bot.register_telegram_webhook(bot_token, APP_URL)
+
+
+@app.post("/api/telegram/webhook")
+async def telegram_webhook_receiver(request: Request):
+    """100% Free Upgrade 4: Secure Telegram command receiver (/status, /scan, /leaks, /audit, /raport)."""
+    shop = default_shop()
+    settings = db.get_shop_settings(shop) or {}
+    bot_token = (settings.get("telegram_bot_token") or "").strip()
+    header_secret = request.headers.get("x-telegram-bot-api-secret-token")
+    if not telegram_bot.verify_telegram_secret(header_secret, bot_token):
+        raise HTTPException(403, "invalid_telegram_secret")
+    try:
+        update = await request.json()
+    except Exception:
+        update = {}
+
+    async def _cmd_status() -> str:
+        rec = db.get_shop(shop) or {}
+        snap = await get_resilient_store_snapshot(shop, rec.get("access_token", ""), rec.get("shop_name", ""))
+        score = (store_watchdog.state.get("last_report") or {}).get("health_score", "—")
+        return (
+            "📊 <b>Status Grozavu (Live)</b>\n\n"
+            f"• <b>Comenzi 30 zile:</b> {snap.get('orders_30d', '—')} ({snap.get('revenue_30d', '—')} {snap.get('currency', 'EUR')})\n"
+            f"• <b>Coșuri abandonate (7z):</b> {snap.get('abandoned_checkouts_7d', '—')}\n"
+            f"• <b>Scor Gardian 24/7:</b> {score}/100"
+        )
+
+    async def _cmd_scan() -> str:
+        prods, _ = await load_feed_products(shop)
+        if not prods:
+            return "⚠️ Nu pot citi produsele din Shopify acum."
+        gsc = await _gsc_for_visibility()
+        res = await brain.run_proactive_scan(
+            toolbox=_agent_toolbox(shop), shop=shop, products=prods, gsc_report=gsc,
+            ai_advisor=ai, mobile_notifier=None, shop_settings=settings, app_url=APP_URL,
+        )
+        props = res.get("proposals") or []
+        if not props:
+            return "✅ Scanare completă — nu am găsit propuneri noi urgente azi."
+        lines = [f"🤖 <b>Am găsit {len(props)} propuneri (nimic nu se aplică fără aprobare):</b>\n"]
+        for p in props:
+            url = brain.create_mobile_approval_url(shop, p["id"], APP_URL) or ""
+            t = html_lib.escape(str(p.get("title") or "Propunere"))
+            lines.append(f"• {t}" + (f" — <a href=\"{html_lib.escape(url)}\">Aprobă / Respinge</a>" if url else ""))
+        return "\n".join(lines)
+
+    async def _cmd_leaks() -> str:
+        prods, _ = await load_feed_products(shop)
+        orders = await _fetch_recent_orders_for_outcomes(shop, days=30)
+        ga4_p = await google_traffic.fetch_ga4_product_pages(days=28) if google_traffic.is_ga4_configured() else None
+        r = growth_radar.build_conversion_leak_radar(prods or [], orders=orders, ga4_product_pages=ga4_p, currency=FEED_CURRENCY)
+        leaks = r.get("leaks") or []
+        if not leaks:
+            return "✅ Nu am detectat scurgeri majore de conversie în GA4."
+        lines = ["🔎 <b>Top produse cu trafic GA4 dar 0 vânzări:</b>\n"]
+        for x in leaks[:4]:
+            lines.append(f"• <b>{html_lib.escape(x['title'])}</b> — {x['views']} viz. / {x['orders_units_30d']} comenzi\n  <i>{html_lib.escape(x['diagnostics'][0])}</i>")
+        return "\n".join(lines)
+
+    async def _cmd_audit() -> str:
+        prods, _ = await load_feed_products(shop)
+        xml_c = build_google_merchant_xml(prods or [], shop_domain=BRAND_DOMAIN, currency=FEED_CURRENCY) if prods else ""
+        fv = validate_google_merchant_feed(xml_c) if xml_c else None
+        a = growth_radar.audit_catalog_health(prods or [], feed_validation=fv, currency=FEED_CURRENCY)
+        c = a.get("counts") or {}
+        return (
+            f"📦 <b>Audit Catalog ({a.get('active_products', 0)} produse active)</b>\n"
+            f"• <b>Scor catalog:</b> {a.get('catalog_health_pct', '—')}/100\n"
+            f"• <b>Descrieri scurte (&lt;120 car.):</b> {c.get('short_descriptions', 0)}\n"
+            f"• <b>Sub 2 imagini:</b> {c.get('low_images', 0)}\n"
+            f"• <b>Avertismente Google Merchant:</b> {c.get('feed_warnings', 0)}"
+        )
+
+    async def _cmd_raport() -> str:
+        latest = db.get_latest_weekly_briefing(shop)
+        if not latest:
+            rec = db.get_shop(shop) or {}
+            snap = await get_resilient_store_snapshot(shop, rec.get("access_token", ""), rec.get("shop_name", ""))
+            traffic = await google_traffic.get_combined_report(days=28, force_refresh=False) if google_traffic.is_configured() else None
+            latest = brain.build_monday_briefing(shop, snap, traffic_report=traffic, ab_report=experiments.learning_report(shop), app_url=APP_URL)
+        return mobile_notifier.format_telegram_message("weekly_monday_briefing", latest)
+
+    return await telegram_bot.handle_telegram_update(
+        update,
+        settings=settings,
+        handlers={
+            "status": _cmd_status,
+            "scan": _cmd_scan,
+            "leaks": _cmd_leaks,
+            "audit": _cmd_audit,
+            "raport": _cmd_raport,
+        },
+        send_fn=mobile_notifier.send_telegram_notification,
+    )
+
+
 @app.post("/api/briefing/weekly/generate")
 async def generate_weekly_briefing_now(req: ShopOnlyRequest, auth: AuthContext = Depends(require_auth)):
     shop = resolve_shop(auth, req.shop)
@@ -1061,14 +1261,15 @@ async def maybe_refresh_weekly_jobs(shop: str) -> None:
         except Exception as e:
             print(f"[MondayBriefing warning]: {e}")
 
-    # 6. Weekly market report
+    # 6. Weekly market report (skip background auto-run on free tier when GEMINI_SEARCH_API_KEY
+    #    is absent, so we never burn free Gemini quota or spam 429s in the background)
     try:
         latest = db.get_latest_market_report(shop)
     except Exception:
         latest = None
     last = _MARKET_REPORT_LAST_ATTEMPT.get(shop) or {}
     failed_recently = (not last.get("ok", True)) and time.time() - float(last.get("ts") or 0) < MARKET_REPORT_RETRY_AFTER_FAIL
-    if (market_intel.report_is_stale(latest) and len(ai._get_api_key()) >= 10
+    if (market_intel.report_is_stale(latest) and len(ai._get_search_api_key()) >= 10
             and not _MARKET_REPORT_RUNNING.get(shop) and not failed_recently):
         asyncio.create_task(build_and_store_market_report(shop))
 

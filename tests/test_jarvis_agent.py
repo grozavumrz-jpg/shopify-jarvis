@@ -354,7 +354,8 @@ class AgentToolsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.fake.writes, [])
 
     async def test_discount_create_and_deactivate(self):
-        rec = await self._propose("create_discount", {"code": "blackfriday20", "percent": 20, "ends_at": "2026-11-30",
+        rec = await self._propose("create_discount", {"code": "blackfriday20", "percent": 20,
+                                                      "starts_at": "2026-11-20", "ends_at": "2026-11-30",
                                                       "usage_limit": 100, "min_subtotal_eur": 60})
         self.assertEqual(rec["args"]["code"], "BLACKFRIDAY20")
         res = await agent.approve_action(self.tb, self.shop, rec["id"])

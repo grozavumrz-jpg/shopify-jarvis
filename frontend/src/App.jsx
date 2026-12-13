@@ -682,6 +682,15 @@ export default function App() {
   const [runningProactive, setRunningProactive] = useState(false)
   const [measuringOutcomes, setMeasuringOutcomes] = useState(false)
   const [rejectReasons, setRejectReasons] = useState({})
+  const [conversionLeaks, setConversionLeaks] = useState(null)
+  const [loadingLeaks, setLoadingLeaks] = useState(false)
+  const [catalogAudit, setCatalogAudit] = useState(null)
+  const [loadingCatalogAudit, setLoadingCatalogAudit] = useState(false)
+  const [contentPlan, setContentPlan] = useState(null)
+  const [loadingContentPlan, setLoadingContentPlan] = useState(false)
+  const [freeTrends, setFreeTrends] = useState(null)
+  const [loadingFreeTrends, setLoadingFreeTrends] = useState(false)
+  const [settingUpTelegram, setSettingUpTelegram] = useState(false)
 
   // Delivery & Email Gateway State
   const [deliverySettings, setDeliverySettings] = useState({
@@ -1346,6 +1355,103 @@ export default function App() {
       showToast('⚠️ ' + e.message)
     } finally {
       setGeneratingWeekly(false)
+    }
+  }
+
+  const handleLoadConversionLeaks = async () => {
+    if (loadingLeaks) return
+    setLoadingLeaks(true)
+    try {
+      const res = await api(`/api/growth/conversion-leaks?${qShop}`)
+      const data = await readJson(res)
+      if (res.ok) setConversionLeaks(data)
+      else showToast('⚠️ Radar conversie: ' + errorText(data, res))
+    } catch (e) {
+      showToast('⚠️ ' + e.message)
+    } finally {
+      setLoadingLeaks(false)
+    }
+  }
+
+  const handleProposeLeakFix = async (productId) => {
+    try {
+      const res = await apiPost('/api/growth/conversion-leaks/propose', { shop, product_id: String(productId) })
+      const data = await readJson(res)
+      if (res.ok && data.action) {
+        await loadAgentJournal()
+        showToast('✅ Propunere creată! Verifică cardul de mai sus și apasă „Aprobă”.')
+      } else {
+        showToast('⚠️ Propunere: ' + errorText(data, res))
+      }
+    } catch (e) {
+      showToast('⚠️ ' + e.message)
+    }
+  }
+
+  const handleLoadCatalogAudit = async () => {
+    if (loadingCatalogAudit) return
+    setLoadingCatalogAudit(true)
+    try {
+      const res = await api(`/api/growth/catalog-audit?${qShop}`)
+      const data = await readJson(res)
+      if (res.ok) setCatalogAudit(data)
+      else showToast('⚠️ Audit catalog: ' + errorText(data, res))
+    } catch (e) {
+      showToast('⚠️ ' + e.message)
+    } finally {
+      setLoadingCatalogAudit(false)
+    }
+  }
+
+  const handleLoadContentPlan = async () => {
+    if (loadingContentPlan) return
+    setLoadingContentPlan(true)
+    try {
+      const res = await api(`/api/growth/content-plan?${qShop}`)
+      const data = await readJson(res)
+      if (res.ok) {
+        setContentPlan(data)
+        showToast('🎬 Plan săptămânal de conținut pregătit!')
+      } else {
+        showToast('⚠️ Plan conținut: ' + errorText(data, res))
+      }
+    } catch (e) {
+      showToast('⚠️ ' + e.message)
+    } finally {
+      setLoadingContentPlan(false)
+    }
+  }
+
+  const handleLoadFreeTrends = async () => {
+    if (loadingFreeTrends) return
+    setLoadingFreeTrends(true)
+    try {
+      const res = await api(`/api/growth/free-trends?${qShop}`)
+      const data = await readJson(res)
+      if (res.ok) setFreeTrends(data)
+      else showToast('⚠️ Trenduri: ' + errorText(data, res))
+    } catch (e) {
+      showToast('⚠️ ' + e.message)
+    } finally {
+      setLoadingFreeTrends(false)
+    }
+  }
+
+  const handleSetupTelegramWebhook = async () => {
+    if (settingUpTelegram) return
+    setSettingUpTelegram(true)
+    try {
+      const res = await apiPost('/api/telegram/setup-webhook', { shop })
+      const data = await readJson(res)
+      if (res.ok && data.ok) {
+        showToast('📲 Comenzile Telegram (/status, /scan, /leaks, /audit, /raport) au fost activate!')
+      } else {
+        showToast('⚠️ Telegram: ' + (data.error || errorText(data, res)))
+      }
+    } catch (e) {
+      showToast('⚠️ ' + e.message)
+    } finally {
+      setSettingUpTelegram(false)
     }
   }
 
@@ -2753,6 +2859,155 @@ export default function App() {
                       Încă nu există acțiuni cu 14 zile trecute de la aprobare.
                     </div>
                   )}
+
+                  <hr style={{ border: 'none', borderTop: '1px solid #44403c', margin: '20px 0' }} />
+
+                  {/* Free Upgrade 1: Conversion Leak Radar */}
+                  <div className="card-title" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+                    <span>🔎 Radar de Conversie (GA4 + Shopify · 100% Gratis)</span>
+                    <button className="calculate-btn" disabled={loadingLeaks} onClick={handleLoadConversionLeaks}>
+                      {loadingLeaks ? '⏳ Analizez...' : '🔎 Găsește Scurgeri de Conversie'}
+                    </button>
+                  </div>
+                  <p className="card-desc">
+                    Corelează paginile de produs cu trafic real în GA4 cu comenzile din Shopify (30 zile) ca să vezi exact unde intră oameni dar nu cumpără — și generezi cu 1 click propunerea AEO/SEO de reparare.
+                  </p>
+                  {conversionLeaks && (
+                    <div style={{ marginBottom: '18px' }}>
+                      {asArray(conversionLeaks.leaks).length > 0 ? (
+                        asArray(conversionLeaks.leaks).slice(0, 6).map((l, i) => (
+                          <div key={l.product_id || i} style={{ background: '#1c1917', border: '1px solid #78350f', borderRadius: '8px', padding: '12px', marginBottom: '8px' }}>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                              <strong style={{ color: '#fef3c7', fontSize: '14px' }}>{l.title}</strong>
+                              <span style={{ fontSize: '12px', color: '#fca5a5', fontWeight: 700 }}>
+                                {l.views} vizualizări · {l.orders_units_30d} comenzi
+                              </span>
+                            </div>
+                            <div style={{ fontSize: '12.5px', color: '#d6d3d1', margin: '6px 0' }}>
+                              {asArray(l.diagnostics).map((d, j) => <div key={j}>• {d}</div>)}
+                            </div>
+                            <button className="test-btn" onClick={() => handleProposeLeakFix(l.product_id)}>
+                              🛠️ Propune Fix AEO/SEO (cu aprobare)
+                            </button>
+                          </div>
+                        ))
+                      ) : (
+                        <div style={{ fontSize: '13px', color: '#6ee7b7' }}>✅ {conversionLeaks.note}</div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Free Upgrade 2: Automated Catalog & Feed Audit */}
+                  <div className="card-title" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+                    <span>📦 Audit Automat Catalog & Google Merchant</span>
+                    <button className="calculate-btn" disabled={loadingCatalogAudit} onClick={handleLoadCatalogAudit}>
+                      {loadingCatalogAudit ? '⏳ Scanez catalogul...' : '📦 Auditează Toate Produsele'}
+                    </button>
+                  </div>
+                  <p className="card-desc">
+                    Verifică toate produsele active și feed-ul Google Merchant (descrieri scurte, imagini lipsă, product_type, prețuri atipice și avertismente Merchant precum &lt;g:size&gt;).
+                  </p>
+                  {catalogAudit && (
+                    <div style={{ background: '#1c1917', border: '1px solid #44403c', borderRadius: '10px', padding: '14px', marginBottom: '18px' }}>
+                      <div style={{ fontSize: '15px', fontWeight: 700, color: '#fbbf24', marginBottom: '8px' }}>
+                        Scor Catalog: {catalogAudit.catalog_health_pct}/100 ({catalogAudit.active_products} produse active)
+                      </div>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '10px', fontSize: '12.5px', color: '#e7e5e4', marginBottom: '10px' }}>
+                        <span>📝 Descrieri scurte: <strong>{catalogAudit.counts?.short_descriptions || 0}</strong></span>
+                        <span>🖼️ Sub 2 poze: <strong>{catalogAudit.counts?.low_images || 0}</strong></span>
+                        <span>🏷️ Fără product_type: <strong>{catalogAudit.counts?.missing_product_type || 0}</strong></span>
+                        <span>⚠️ Avertismente Merchant: <strong>{catalogAudit.counts?.feed_warnings || 0}</strong></span>
+                      </div>
+                      {asArray(catalogAudit.feed_warnings).slice(0, 4).map((w, i) => (
+                        <div key={i} style={{ fontSize: '12px', color: '#fcd34d', marginBottom: '3px' }}>⚠️ {w}</div>
+                      ))}
+                      {asArray(catalogAudit.top_fix_candidates).slice(0, 5).map((c, i) => (
+                        <div key={c.id || i} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', borderTop: '1px solid #292524', paddingTop: '8px', marginTop: '8px', flexWrap: 'wrap' }}>
+                          <div>
+                            <div style={{ fontSize: '13px', fontWeight: 700, color: '#fef3c7' }}>{c.title}</div>
+                            <div style={{ fontSize: '12px', color: '#a8a29e' }}>{asArray(c.problems).join(' · ')}</div>
+                          </div>
+                          <button className="test-btn" onClick={() => handleProposeLeakFix(c.id)}>🛠️ Propune Fix</button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Free Upgrade 5: Weekly Content Plan */}
+                  <div className="card-title" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+                    <span>🎬 Plan Săptămânal TikTok / Reels & Newsletter (100% Gratis)</span>
+                    <button className="calculate-btn" disabled={loadingContentPlan} onClick={handleLoadContentPlan}>
+                      {loadingContentPlan ? '⏳ Pregătesc planul...' : '🎬 Generează Plan Săptămânal'}
+                    </button>
+                  </div>
+                  <p className="card-desc">
+                    3 idei concrete de filmat (Luni, Miercuri, Vineri) + 1 idee de newsletter, bazate direct pe căutările reale Google și produsele tale cele mai vizitate.
+                  </p>
+                  {contentPlan && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', marginBottom: '18px' }}>
+                      {asArray(contentPlan.posts).map((p, i) => (
+                        <div key={i} style={{ background: '#1c1917', border: '1px solid #44403c', borderRadius: '8px', padding: '12px' }}>
+                          <div style={{ fontSize: '13.5px', fontWeight: 700, color: '#fbbf24' }}>{p.day} · {p.product_title}</div>
+                          <div style={{ fontSize: '12px', color: '#a8a29e', marginBottom: '6px' }}>{p.data_trigger}</div>
+                          <div style={{ fontSize: '13px', color: '#fef3c7', marginBottom: '6px' }}><strong>Hook 0–3s:</strong> {p.hook_0_3s}</div>
+                          <div style={{ fontSize: '12.5px', color: '#d6d3d1', marginBottom: '6px' }}>
+                            {asArray(p.shots).map((s, j) => <div key={j}>• {s}</div>)}
+                          </div>
+                          <button className="test-btn" onClick={() => handleCopy(p.caption, '📋 Caption copiat!')}>📋 Copiază caption</button>
+                        </div>
+                      ))}
+                      {contentPlan.newsletter && (
+                        <div style={{ background: '#1c1917', border: '1px solid #065f46', borderRadius: '8px', padding: '12px' }}>
+                          <div style={{ fontSize: '13px', fontWeight: 700, color: '#6ee7b7' }}>✉️ Newsletter: {contentPlan.newsletter.subject}</div>
+                          <div style={{ fontSize: '12.5px', color: '#d6d3d1', marginTop: '4px' }}>{contentPlan.newsletter.angle} ({contentPlan.newsletter.audience})</div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Free Upgrade 6: 100% Free Live Trends */}
+                  <div className="card-title" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+                    <span>🔥 Trenduri Live 100% Gratis (Spania & România)</span>
+                    <button className="calculate-btn" disabled={loadingFreeTrends} onClick={handleLoadFreeTrends}>
+                      {loadingFreeTrends ? '⏳ Încarc trenduri...' : '🔥 Încarcă Trenduri Gratis'}
+                    </button>
+                  </div>
+                  <p className="card-desc">
+                    Citește direct Google Trends RSS (Spania & România) + Google Autocomplete pentru streetwear — 0 EUR, fără card și fără cheie de căutare plătită.
+                  </p>
+                  {freeTrends && (
+                    <div style={{ background: '#1c1917', border: '1px solid #44403c', borderRadius: '10px', padding: '14px', marginBottom: '18px' }}>
+                      {asArray(freeTrends.streetwear_autocomplete).map((s, i) => (
+                        <div key={i} style={{ marginBottom: '8px' }}>
+                          <div style={{ fontSize: '12.5px', fontWeight: 700, color: '#fbbf24' }}>🔍 {s.seed} ({s.lang.toUpperCase()})</div>
+                          <div style={{ fontSize: '12.5px', color: '#e7e5e4' }}>{asArray(s.suggestions).join(' · ') || '—'}</div>
+                        </div>
+                      ))}
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '10px', marginTop: '10px' }}>
+                        {Object.entries(freeTrends.trends_by_geo || {}).map(([geo, list]) => (
+                          <div key={geo} style={{ background: '#0c0a09', border: '1px solid #292524', borderRadius: '8px', padding: '10px' }}>
+                            <div style={{ fontSize: '12px', fontWeight: 700, color: '#fbbf24', marginBottom: '4px' }}>📈 Google Trends {geo}</div>
+                            {asArray(list).slice(0, 6).map((t, j) => (
+                              <div key={j} style={{ fontSize: '12px', color: t.fashion_related ? '#6ee7b7' : '#d6d3d1' }}>
+                                {t.fashion_related ? '👕 ' : '• '}{t.title}
+                              </div>
+                            ))}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Free Upgrade 4: Direct Telegram Command Controller */}
+                  <div className="card-title" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+                    <span>📲 Control Direct din Telegram (100% Gratis)</span>
+                    <button className="calculate-btn" disabled={settingUpTelegram} onClick={handleSetupTelegramWebhook}>
+                      {settingUpTelegram ? '⏳ Se activează...' : '🔗 Activează Comenzi Telegram'}
+                    </button>
+                  </div>
+                  <p className="card-desc">
+                    După ce ai salvat Bot Token + Chat ID în Setări, apasă butonul și îi poți scrie direct lui Jarvis pe Telegram: <strong>/status</strong>, <strong>/scan</strong>, <strong>/leaks</strong>, <strong>/audit</strong>, <strong>/raport</strong>. Securizat strict pe Chat ID-ul tău + token HMAC.
+                  </p>
                 </div>
               </div>
             )}

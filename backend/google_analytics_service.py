@@ -480,6 +480,55 @@ class GoogleTrafficService:
         out.update(connected=True, hours=sorted(hours, key=lambda x: x["hour"]))
         return out
 
+    async def fetch_ga4_product_pages(self, days: int = 28, limit: int = 50) -> Dict[str, Any]:
+        """Real GA4 views & sessions for /products/* pages (used by Conversion Leak Radar)."""
+        days = max(1, min(int(days or 28), 90))
+        property_id = self._ga4_property_id()
+        out: Dict[str, Any] = {"configured": self.is_ga4_configured(), "connected": False, "days": days, "pages": []}
+        if not out["configured"]:
+            return out
+        token, tok_err = await self._get_access_token([GA4_SCOPE])
+        if not token:
+            out["error"] = tok_err
+            return out
+        body = {
+            "dateRanges": [{"startDate": f"{days}daysAgo", "endDate": "today"}],
+            "dimensions": [{"name": "pagePath"}],
+            "metrics": [
+                {"name": "screenPageViews"},
+                {"name": "sessions"},
+                {"name": "engagedSessions"},
+            ],
+            "dimensionFilter": {
+                "filter": {
+                    "fieldName": "pagePath",
+                    "stringFilter": {"matchType": "CONTAINS", "value": "/products/"},
+                }
+            },
+            "orderBys": [{"metric": {"metricName": "screenPageViews"}, "desc": True}],
+            "limit": max(5, min(int(limit or 50), 100)),
+        }
+        async with httpx.AsyncClient(timeout=GOOGLE_API_TIMEOUT) as client:
+            res, _code, err = await self._run_ga4_report(client, token, property_id, body)
+        if res is None:
+            out["error"] = err
+            return out
+        pages: List[Dict[str, Any]] = []
+        for row in res.get("rows") or []:
+            dims = row.get("dimensionValues") or []
+            mets = row.get("metricValues") or []
+            path = str((dims[0] or {}).get("value") or "").strip() if dims else ""
+            if "/products/" not in path:
+                continue
+            pages.append({
+                "path": path,
+                "views": _safe_int((mets[0] or {}).get("value") if mets else 0),
+                "sessions": _safe_int((mets[1] or {}).get("value") if len(mets) > 1 else 0),
+                "engaged_sessions": _safe_int((mets[2] or {}).get("value") if len(mets) > 2 else 0),
+            })
+        out.update(connected=True, pages=pages)
+        return out
+
     async def fetch_ga4_report(self, days: int = 28) -> Dict[str, Any]:
         days = max(1, min(int(days or 28), 90))
         property_id = self._ga4_property_id()
