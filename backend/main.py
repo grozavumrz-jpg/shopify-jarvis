@@ -856,10 +856,12 @@ async def mobile_approval_view(action_id: str, t: str = Query("")):
 @app.post("/m/approve/{action_id}", response_class=HTMLResponse)
 async def mobile_approval_submit(action_id: str, request: Request):
     """Upgrade 4: Execute mobile approve/reject after verifying HMAC token."""
-    form = await request.form()
-    t = str(form.get("t") or "").strip()
-    decision = str(form.get("decision") or "").strip().lower()
-    reason = str(form.get("reason") or "").strip()
+    from urllib.parse import parse_qs
+    raw_body = (await request.body()).decode("utf-8", errors="ignore")
+    parsed = parse_qs(raw_body, keep_blank_values=True)
+    t = (parsed.get("t") or [""])[0].strip()
+    decision = (parsed.get("decision") or [""])[0].strip().lower()
+    reason = (parsed.get("reason") or [""])[0].strip()
     verified = brain.verify_mobile_token(t, expected_action_id=action_id)
     if not verified:
         return HTMLResponse(

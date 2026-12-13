@@ -232,6 +232,25 @@ class AutonomousBrainTests(unittest.TestCase):
         self.assertIn('method="POST"', page)
         self.assertIn("Aprobă și aplică în Shopify", page)
 
+    def test_mobile_endpoint_post_without_multipart(self):
+        from fastapi.testclient import TestClient
+        import main as main_mod
+        rec = {
+            "id": "act_mobile_post", "shop": SHOP, "status": "proposed", "action": "change_prices",
+            "args": {}, "before": {}, "after": {}, "title": "Reducere Test",
+            "rows": [], "warnings": [], "target": {},
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        db.save_agent_action(SHOP, rec)
+        tok = brain.sign_mobile_token(SHOP, "act_mobile_post", ttl_seconds=3600)
+        client = TestClient(main_mod.app)
+        g = client.get(f"/m/approve/act_mobile_post?t={tok}")
+        self.assertEqual(g.status_code, 200)
+        self.assertEqual(db.get_agent_action(SHOP, "act_mobile_post")["status"], "proposed")
+        p = client.post("/m/approve/act_mobile_post", data={"t": tok, "decision": "reject", "reason": "Nu acum"})
+        self.assertEqual(p.status_code, 200)
+        self.assertEqual(db.get_agent_action(SHOP, "act_mobile_post")["status"], "rejected")
+
     # ── Upgrade 5: Monday Weekly Executive Briefing & Notifier formats ──────
     def test_monday_briefing_and_notifier_formatting(self):
         monday_morning = datetime(2026, 11, 23, 8, 30, tzinfo=timezone.utc)  # 09:30 Madrid (Monday)
