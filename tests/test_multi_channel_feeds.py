@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "backend"))
 
 import main  # noqa: E402
 from multi_channel_feed_engine import (  # noqa: E402
-    build_localized_feed_items, render_feed_by_format, validate_feed_payload,
+    _glami_size,    build_localized_feed_items, render_feed_by_format, validate_feed_payload,
 )
 
 G = "{http://base.google.com/ns/1.0}"
@@ -103,6 +103,8 @@ class FeedEngineTests(unittest.TestCase):
         nodes = self.glami(kid, {**product(9, 1, "Turbo Dino Hoodie"), "product_type": "Hoodie", "tags": "kids"})
         self.assertEqual([n.findtext("ITEM_ID") for n in nodes], ["1", "900"])  # Pink has no photo of its own
         self.assertEqual(self.params(nodes[0])["size"], "2 Y")
+        self.assertEqual([_glami_size({"size": x, "age_group": "kids"})[0] for x in ("6", "6X", "7", "6-12m", "M")],
+                         ["6 Y", "6-7 Y", "7 Y", "6-12 M", "M"])
         self.assertEqual([n.findtext("CATEGORYTEXT").split(" | ")[-1] for n in nodes], ["Tricouri fete", "Hanorace băieți"])
 
 

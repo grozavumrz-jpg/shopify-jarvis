@@ -475,7 +475,9 @@ def _glami_size(it: Dict[str, Any]) -> Tuple[str, str]:
     if m:
         return m.group(1), "EU"
     if str(it.get("age_group") or "adult") != "adult":
-        m = re.fullmatch(r"(\d+(?:-\d+)?)\s*(m?)[TX]?", size, re.I)
+        if size.upper() == "6X":  # US size between 6 and 7; "6" would duplicate the real size 6
+            return "6-7 Y", "EU"
+        m = re.fullmatch(r"(\d+(?:-\d+)?)\s*(m?)T?", size, re.I)
         if m:
             return f"{m.group(1)} {'M' if m.group(2) else 'Y'}", "EU"
     return size, "EU"
