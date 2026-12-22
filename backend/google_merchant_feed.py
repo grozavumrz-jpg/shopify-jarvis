@@ -34,25 +34,34 @@ ALLOWED_CONDITION = {"new", "refurbished", "used"}
 PRICE_RE = re.compile(r"^\d+(\.\d{1,2})? [A-Z]{3}$")
 GTIN_RE = re.compile(r"^(\d{8}|\d{12}|\d{13}|\d{14})$")
 
-# keyword -> Google product category (text form of the official taxonomy)
-# Specific accessories & gift cards MUST come BEFORE broad clothing keywords like "top" (which matches "top handle" on backpacks!)
+# keyword -> Google product category (text form of the official taxonomy).
+# Keywords match whole words (plural allowed): "cap" must never match a "Numbered Capsule" tag.
 _CATEGORY_RULES: List[Tuple[Tuple[str, ...], str]] = [
     (("gift card", "gift-card", "tarjeta regalo", "card cadou"),
      "Arts & Entertainment > Party & Celebration > Gift Giving > Gift Cards"),
-    (("backpack", "rucksack", "tote", "sling", "belt bag", "gym bag", "day bag", "duffle", "crossbody", "bag", "bolso", "geantă", "geanta", "mochila"),
+    (("sneaker", "shoe", "slip-on", "high-top", "slide", "sandal", "zapatilla", "pantofi", "șlapi"),
+     "Apparel & Accessories > Shoes"),
+    (("backpack", "rucksack", "tote", "sling", "belt bag", "gym bag", "day bag", "duffle", "crossbody", "weekender", "bag", "bolso", "geantă", "geanta", "mochila"),
      "Apparel & Accessories > Handbags, Wallets & Cases"),
-    (("cap", "hat", "beanie", "gorra", "șapcă", "sapca", "bucket"),
+    (("cap", "hat", "beanie", "gorra", "șapcă", "sapca"),
      "Apparel & Accessories > Clothing Accessories > Hats"),
-    (("hoodie", "hoody", "sweatshirt", "crewneck", "sudadera", "hanorac", "jumper", "pullover"),
-     "Apparel & Accessories > Clothing > Shirts & Tops"),
-    (("t-shirt", "tshirt", "tee", "camiseta", "tricou", "top", "polo", "shirt", "long sleeve"),
+    (("rash guard", "swim short", "swimwear", "boardshort"),
+     "Apparel & Accessories > Clothing > Swimwear"),
+    (("hoodie", "hoody", "sweatshirt", "sweater", "crewneck", "sudadera", "hanorac", "jumper", "pullover"),
      "Apparel & Accessories > Clothing > Shirts & Tops"),
     (("jacket", "windbreaker", "coat", "bomber", "chaqueta", "geacă", "geaca", "parka", "puffer"),
      "Apparel & Accessories > Clothing > Outerwear > Coats & Jackets"),
-    (("jogger", "pants", "trousers", "sweatpants", "pantal", "pantaloni", "shorts", "leggings"),
+    (("t-shirt", "tshirt", "tee", "camiseta", "tricou", "tank top", "top", "polo", "shirt", "long sleeve"),
+     "Apparel & Accessories > Clothing > Shirts & Tops"),
+    (("shorts",), "Apparel & Accessories > Clothing > Shorts"),
+    (("jogger", "pants", "trousers", "sweatpants", "pantalon", "pantalón", "pantalones", "pantaloni", "leggings"),
      "Apparel & Accessories > Clothing > Pants"),
-    (("sock", "calcet", "șosete", "sosete"),
+    (("sock", "calcetín", "calcetines", "șosete", "sosete"),
      "Apparel & Accessories > Clothing > Underwear & Socks > Socks"),
+]
+_CATEGORY_RES: List[Tuple[re.Pattern, str]] = [
+    (re.compile(r"(?<!\w)(?:" + "|".join(re.escape(k) for k in kws) + r")(?:e?s)?(?!\w)"), cat)
+    for kws, cat in _CATEGORY_RULES
 ]
 DEFAULT_CATEGORY = "Apparel & Accessories > Clothing"
 
@@ -76,14 +85,12 @@ def _plain_text(val: Optional[str]) -> str:
 
 
 def _category_for(product: Dict[str, Any]) -> str:
-    hay = " ".join([
-        str(product.get("product_type") or ""),
-        str(product.get("title") or ""),
-        str(product.get("tags") or ""),
-    ]).lower()
-    for keywords, category in _CATEGORY_RULES:
-        if any(k in hay for k in keywords):
-            return category
+    """The product type decides; the title, then the tags, only when the type says nothing."""
+    for field in ("product_type", "title", "tags"):
+        text = str(product.get(field) or "").lower()
+        for rx, category in _CATEGORY_RES:
+            if rx.search(text):
+                return category
     return DEFAULT_CATEGORY
 
 
@@ -190,6 +197,28 @@ def _age_group_for(product: Dict[str, Any]) -> str:
     hay = " ".join([str(product.get("title") or ""), str(product.get("product_type") or ""),
                     str(product.get("tags") or "")]).lower()
     return "kids" if _KIDS_RE.search(hay) else "adult"
+
+
+def _variant_gender(product: Dict[str, Any], variant: Dict[str, Any]) -> str:
+    """'male'/'female' when an option (e.g. shoes: Style = Men / Women) splits the product by gender, else ''."""
+    for idx, opt in enumerate(product.get("options") or [], start=1):
+        pos = int((opt.get("position") if isinstance(opt, dict) else None) or idx)
+        val = str(variant.get(f"option{pos}") or "").strip().lower()
+        if re.fullmatch(r"men(?:['’]?s)?", val):
+            return "male"
+        if re.fullmatch(r"women(?:['’]?s)?", val):
+            return "female"
+    return ""
+
+
+def _age_group_for_size(age_group: str, size: str) -> str:
+    """Google/Meta age bands: baby sizes up to 12 months are 'infant', 12-24 months and 2T-5T 'toddler'."""
+    if age_group != "kids":
+        return age_group
+    m = re.fullmatch(r"(\d+)-(\d+)\s*m", size.strip(), re.I)
+    if m:
+        return "infant" if int(m.group(2)) <= 12 else "toddler"
+    return "toddler" if re.fullmatch(r"[2-5]T", size.strip(), re.I) else age_group
 
 
 def _colour_from_title(product: Dict[str, Any]) -> str:
@@ -413,8 +442,8 @@ def build_feed_items(
                 "brand": brand,
                 "google_product_category": category,
                 "product_type": str(p.get("product_type") or "").strip() or category.split(" > ")[-1],
-                "gender": gender,
-                "age_group": age_group,
+                "gender": _variant_gender(p, v) or gender,
+                "age_group": _age_group_for_size(age_group, size),
             }
             if compare_at and compare_at > price:
                 item["price"] = f"{compare_at:.2f} {currency}"

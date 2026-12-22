@@ -27,12 +27,14 @@ from google_merchant_feed import (
     G_NS,
     GTIN_RE,
     _age_group_for,
+    _age_group_for_size,
     _category_for,
     _colour_from_category,
     _colour_from_description,
     _colour_from_images,
     _colour_from_title,
     _gender_for,
+    _variant_gender,
     _is_sellable_product,
     _material_for,
     _option_positions,
@@ -331,7 +333,9 @@ def _collection_label(category: str, age_group: str, title: str, product_type: s
         return "Gift Cards"
     if age_group == "kids":
         return "Kids Collection"
-    if any(k in hay for k in ("backpack", "tote", "bag", "sling", "cap", "hat", "beanie")):
+    if "> shoes" in hay:
+        return "Shoes"
+    if re.search(r"\b(backpack|tote|bag|sling|cap|hat|beanie)s?\b", f"{title} {product_type}".lower()):
         return "Bags & Accessories"
     if any(k in hay for k in ("hoodie", "sweatshirt", "crewneck", "fleece", "pullover", "half-zip", "quarter-zip")):
         return "Hoodies & Fleece"
@@ -355,30 +359,126 @@ def _price_tier_label(price: float, currency: str) -> str:
     return "150+ EUR"
 
 
-def _glami_category_text(category: str, gender: str, age_group: str, locale: str) -> str:
-    cat = category.lower()
-    if locale == "ro":
-        who = "Copii" if age_group == "kids" else ("Femei" if gender == "female" else "Bărbați")
-        if "handbags" in cat:
-            return f"{who} | Genți și rucsacuri"
-        if "hats" in cat:
-            return f"{who} | Accesorii | Șepci și căciuli"
-        if "outerwear" in cat or "jackets" in cat:
-            return f"{who} | Îmbrăcăminte | Geci și jachete"
-        if "pants" in cat:
-            return f"{who} | Îmbrăcăminte | Pantaloni"
-        return f"{who} | Îmbrăcăminte | Tricouri și hanorace"
-    # Spanish default
-    who = "Niños" if age_group == "kids" else ("Mujer" if gender == "female" else "Hombre")
-    if "handbags" in cat:
-        return f"{who} | Bolsos y mochilas"
-    if "hats" in cat:
-        return f"{who} | Accesorios | Gorras y gorros"
-    if "outerwear" in cat or "jackets" in cat:
-        return f"{who} | Ropa | Chaquetas y abrigos"
-    if "pants" in cat:
-        return f"{who} | Ropa | Pantalones"
-    return f"{who} | Ropa | Camisetas y sudaderas"
+_GENDER_LABELS = {
+    "en": {"male": "Men", "female": "Women"}, "es": {"male": "Hombre", "female": "Mujer"},
+    "ro": {"male": "Bărbați", "female": "Femei"}, "fr": {"male": "Homme", "female": "Femme"},
+    "de": {"male": "Herren", "female": "Damen"}, "it": {"male": "Uomo", "female": "Donna"},
+}
+
+# GLAMI needs a gender first and has no unisex branch, so a children's design without a "Target gender"
+# metafield goes to the girls' tree when its motif is one of these, otherwise to the boys' tree.
+_GLAMI_GIRLS_RE = re.compile(
+    r"\b(unicorn|kitty|fairy|butterfly|blossom|strawberry|donut|picnic|roller|bunny|boba|dream big|rainbow)\b", re.I)
+
+
+def _glami_kind(it: Dict[str, Any]) -> str:
+    text = f"{it.get('_raw_type') or ''} | {it.get('_raw_title') or it.get('title') or ''}".lower()
+    ptype, _, title = text.partition(" | ")
+    for hay in (ptype, title):
+        for kind, rx in (
+            ("sneakers", r"sneaker|shoe"), ("slides", r"slide|sandal"), ("bucket", r"\bbucket hat|^hat$"),
+            ("beanie", r"beanie"), ("cap", r"\bcaps?\b"), ("backpack", r"backpack"), ("swim", r"swim short|boardshort"),
+            ("tank", r"tank|sleeveless"), ("polo", r"\bpolo\b"), ("hoodie", r"hoodie"),
+            ("sweater", r"sweatshirt|sweater|crewneck|zip pullover"), ("jacket", r"jacket|bomber|windbreaker"),
+            ("tee", r"t-shirt|\btee\b|rash guard|long sleeve"), ("shirt", r"\bshirt\b"), ("leggings", r"legging"),
+            ("shorts", r"\bshorts\b"), ("joggers", r"jogger|track pants"), ("pants", r"\bpants|trousers"),
+        ):
+            if re.search(rx, hay):
+                if kind == "pants" and re.search(r"jogger|track pants", title):
+                    return "joggers"
+                return kind
+        if "bag" in hay:
+            for kind, rx in (("beltbag", r"belt bag"), ("travelbag", r"weekender|duffle|gym bag"), ("tote", r"\btote\b")):
+                if re.search(rx, title):
+                    return kind
+            return "bag"
+    return ""
+
+
+def _glami_category_text(it: Dict[str, Any], locale: str) -> str:
+    """CATEGORYTEXT from GLAMI's own tree (https://www.glami.ro/categorie-xml/); Spanish mirrors its wording."""
+    kind, gender = _glami_kind(it), str(it.get("gender") or "unisex")
+    kids = str(it.get("age_group") or "adult") != "adult"
+    if kids:
+        title = str(it.get("_raw_title") or it.get("title") or "")
+        girl = gender == "female" or (gender == "unisex" and bool(_GLAMI_GIRLS_RE.search(title)))
+    if locale != "ro":
+        who = ("Niña" if girl else "Niño") if kids else ("Mujer" if gender == "female" else "Hombre")
+        section, leaf = {
+            "sneakers": ("Calzado", "Zapatillas"), "slides": ("Calzado", "Chanclas"),
+            "bucket": ("Accesorios", "Sombreros"), "beanie": ("Accesorios", "Gorros"), "cap": ("Accesorios", "Gorras"),
+            "backpack": ("Accesorios", "Mochilas"), "beltbag": ("Accesorios", "Riñoneras"),
+            "travelbag": ("Accesorios", "Bolsas de viaje"), "tote": ("Accesorios", "Bolsos"), "bag": ("Accesorios", "Bolsos"),
+            "swim": ("Ropa", "Bañadores"), "tank": ("Ropa", "Camisetas de tirantes"), "polo": ("Ropa", "Polos"),
+            "hoodie": ("Ropa", "Sudaderas"), "sweater": ("Ropa", "Sudaderas"), "jacket": ("Ropa", "Chaquetas"),
+            "tee": ("Ropa", "Camisetas"), "shirt": ("Ropa", "Camisas"), "leggings": ("Ropa", "Leggings"),
+            "shorts": ("Ropa", "Pantalones cortos"), "joggers": ("Ropa", "Pantalones de chándal"), "pants": ("Ropa", "Pantalones"),
+        }.get(kind, ("Ropa", ""))
+        return " | ".join(x for x in (who, section, leaf) if x)
+
+    if kids and str(it.get("age_group")) == "infant" or kids and re.fullmatch(r"\d+-\d+\s*m", str(it.get("size") or ""), re.I):
+        root = "Îmbrăcăminte și încălțăminte copii"
+        if kind in ("beanie", "cap", "bucket"):
+            return f"{root} | Accesorii copii | Accesorii pentru sugari | Căciuli sugari"
+        leaf = {"hoodie": "Hanorace", "sweater": "Pulovere", "jacket": "Geci", "tee": "Bluze", "shorts": "Pantaloni scurți",
+                "pants": "Pantaloni", "joggers": "Pantaloni", "leggings": "Pantaloni"}.get(kind)
+        return f"{root} | Îmbrăcăminte copii | Îmbrăcăminte sugari" + (f" | {leaf} sugari" if leaf else "")
+    if kids:
+        w = "fete" if girl else "băieți"
+        clothes, acc = f"Îmbrăcăminte copii | Îmbrăcăminte {w}", f"Accesorii copii | Accesorii {w}"
+        hats = f"{acc} | Căciuli și șepci {w}"
+        tops = f"{clothes} | Tricouri și cămăși {w}"
+        jackets = f"{clothes} | Geci, paltoane și veste fete" if girl else f"{clothes} | Jachete, paltoane și veste băieți"
+        path = {
+            "bucket": hats if girl else f"{hats} | Pălării {w}", "beanie": hats if girl else f"{hats} | Căciuli {w}",
+            "cap": hats if girl else f"{hats} | Șepci {w}",
+            "backpack": f"{acc} | Genți {w} | Ghiozdane {w}",
+            **{k: f"{acc} | Genți {w}" for k in ("beltbag", "travelbag", "tote", "bag")},
+            "hoodie": f"{clothes} | Hanorace {w}", "sweater": f"{clothes} | Hanorace {w}", "jacket": f"{jackets} | Geci {w}",
+            "tee": f"{tops} | Tricouri {w}", "polo": f"{tops} | Tricouri polo {w}", "shirt": f"{tops} | Cămăși {w}",
+            "leggings": f"{clothes} | Pantaloni {w}" + (" | Leggings fete" if girl else ""),
+            "shorts": f"{clothes} | Pantaloni scurți {w}", "pants": f"{clothes} | Pantaloni {w}",
+            "joggers": f"{clothes} | Pantaloni {w} | Pantaloni trening {w}",
+        }.get(kind, clothes)
+        return f"Îmbrăcăminte și încălțăminte copii | {path}"
+
+    female = gender == "female"
+    w = "femei" if female else "bărbați"
+    clothes, acc, shoes = f"Îmbrăcăminte {w}", f"Accesorii {w}", f"Încălțăminte {w}"
+    hats, bags = f"{acc} | Căciuli și șepci {w}", f"{acc} | Genți și poșete femei" if female else f"{acc} | Genți bărbați"
+    tops = f"{clothes} | " + ("Topuri, tricouri și maiouri femei" if female else "Tricouri și maiouri bărbați")
+    path = {
+        "sneakers": f"{shoes} | Pantofi sport {w}", "slides": f"{shoes} | Papuci, șlapi și saboți {w} | Șlapi {w}",
+        "bucket": f"{hats} | Pălării {w}", "beanie": f"{hats} | Căciuli {w}", "cap": f"{hats} | Șepci {w}",
+        "backpack": f"{acc} | Rucsacuri {w}", "beltbag": f"{bags} | Borsete de brâu {w}",
+        "travelbag": f"{acc} | Valize și genți de voiaj {w} | Genți de voiaj {w}", "bag": bags,
+        "tote": f"{bags} | Poșete femei | Genți shopper femei" if female else bags,
+        "swim": f"{clothes} | Costume de baie {w}" + ("" if female else " | Șorturi de baie bărbați"),
+        "tank": f"{tops} | Maiouri {w}", "polo": f"{tops} | Tricouri polo {w}", "tee": f"{tops} | Tricouri {w}",
+        "hoodie": f"{clothes} | Hanorace {w}", "sweater": f"{clothes} | Hanorace {w}",
+        "jacket": f"{clothes} | Geci, jachete și paltoane {w} | Geci {w}",
+        "shirt": f"{clothes} | Bluze și cămăși femei | Cămăși femei" if female else f"{clothes} | Cămăși bărbați",
+        "leggings": f"{clothes} | Pantaloni {w} | Leggings {w}", "shorts": f"{clothes} | Pantaloni scurți {w}",
+        "joggers": f"{clothes} | Pantaloni {w} | Pantaloni trening {w}", "pants": f"{clothes} | Pantaloni {w}",
+    }.get(kind, clothes)
+    return f"Îmbrăcăminte și încălțăminte {w} | {path}"
+
+
+def _glami_size(it: Dict[str, Any]) -> Tuple[str, str]:
+    """(size, size_system) as GLAMI writes them: 'M'/INT, '38.5'/EU, '9 Y' and '3 M' for children."""
+    size = str(it.get("size") or "").strip()
+    if not size or size.lower() == "one size":
+        return "One size", "INT"
+    if re.fullmatch(r"(?:\d?X*[SL]|M)(?:/(?:\d?X*[SL]|M))?", size, re.I):
+        return size.upper(), "INT"
+    m = re.fullmatch(r"EU\s*([\d.]+)", size, re.I)
+    if m:
+        return m.group(1), "EU"
+    if str(it.get("age_group") or "adult") != "adult":
+        m = re.fullmatch(r"(\d+(?:-\d+)?)\s*(m?)[TX]?", size, re.I)
+        if m:
+            return f"{m.group(1)} {'M' if m.group(2) else 'Y'}", "EU"
+    return size, "EU"
 
 
 def _fb_product_category(category: str) -> str:
@@ -389,6 +489,12 @@ def _fb_product_category(category: str) -> str:
         return "clothing & accessories > clothing accessories > hats"
     if "outerwear" in low or "jackets" in low:
         return "clothing & accessories > clothing > outerwear"
+    if "shoes" in low:
+        return "clothing & accessories > shoes & footwear"
+    if "swimwear" in low:
+        return "clothing & accessories > clothing > swimwear"
+    if "shorts" in low:
+        return "clothing & accessories > clothing > shorts"
     if "pants" in low:
         return "clothing & accessories > clothing > pants"
     if "socks" in low:
@@ -529,6 +635,10 @@ def build_localized_feed_items(
         multi = len(variants) > 1
         col_label = _collection_label(category, age_group, raw_title, str(p.get("product_type") or ""))
 
+        # Colours the main photo can stand for: the first variant's, and every colour if none has its own photo
+        # but there is only one. A colour outside this set without a photo would be shown in another colour.
+        shown_colours = {str(variants[0].get(f"option{positions['color']}") or "").strip().lower()} if "color" in positions else set()
+
         for v in variants:
             vid = str(v.get("id") or "").strip()
             cp = price_map.get(vid)
@@ -576,7 +686,9 @@ def build_localized_feed_items(
             if not size and (is_one_size_category or (not multi and v_title.lower() in ("", "default title", "one size", "os"))):
                 size = "One Size"
             variant_colour = color if "color" in positions else ""
-            label = " / ".join(x for x in (variant_colour, size if "size" in positions else "") if x) or (
+            v_gender = _variant_gender(p, v)
+            style = _GENDER_LABELS.get(eff_locale, _GENDER_LABELS["en"]).get(v_gender, "")
+            label = " / ".join(x for x in (style, variant_colour, size if "size" in positions else "") if x) or (
                 "" if v_title.lower() == "default title" else v_title
             )
             item_title = f"{title} - {label}" if (multi and label) else title
@@ -595,13 +707,18 @@ def build_localized_feed_items(
                 link_params["utm_campaign"] = utm_campaign
             link = _append_query_params(base_link, link_params)
 
-            image = image_by_id.get(str(v.get("image_id"))) or main_image
+            own_image = image_by_id.get(str(v.get("image_id")))
+            image = own_image or main_image
             on_sale = bool(compare_at and compare_at > price)
 
             item: Dict[str, Any] = {
                 "id": vid,
                 "title": item_title[:150],
-                "_title_without_size": f"{title} - {variant_colour}" if variant_colour else title,
+                "_title_without_size": " - ".join(x for x in (title, " / ".join(y for y in (style, variant_colour) if y)) if x),
+                "_raw_title": raw_title,
+                "_raw_type": str(p.get("product_type") or ""),
+                "_style": v_gender,
+                "_wrong_colour_image": bool(variant_colour and not own_image and variant_colour.lower() not in shown_colours),
                 "description": description[:5000],
                 "link": link,
                 "image_link": image,
@@ -611,8 +728,8 @@ def build_localized_feed_items(
                 "google_product_category": category,
                 "fb_product_category": _fb_product_category(category),
                 "product_type": product_type_loc,
-                "gender": gender,
-                "age_group": age_group,
+                "gender": v_gender or gender,
+                "age_group": _age_group_for_size(age_group, size),
                 "custom_label_0": col_label,
                 "custom_label_1": _price_tier_label(price, currency),
                 "custom_label_2": "Kids" if age_group == "kids" else ("Women" if gender == "female" else ("Men" if gender == "male" else "All-Gender")),
@@ -757,33 +874,35 @@ def render_glami_xml(items: List[Dict[str, Any]], *, locale: str = "ro") -> str:
     color_param_name = "Culoare" if locale == "ro" else "Color"
     mat_param_name = "Material" if locale == "ro" else "Material"
 
+    colour_urls: Dict[Tuple[str, str, str], str] = {}
     for it in items:
+        # GLAMI rejects out-of-stock items and blocks a colour that repeats another colour's photo as a duplicate.
+        if it.get("availability") != "in_stock" or it.get("_wrong_colour_image"):
+            continue
         node = ET.SubElement(root, "SHOPITEM")
         ET.SubElement(node, "ITEM_ID").text = str(it["id"])
-        if it.get("item_group_id"):
-            ET.SubElement(node, "ITEMGROUP_ID").text = str(it["item_group_id"])
+        style = str(it.get("_style") or "")
+        group = str(it.get("item_group_id") or "")
+        if group:
+            ET.SubElement(node, "ITEMGROUP_ID").text = f"{group}-{style}" if style else group
         ET.SubElement(node, "PRODUCTNAME").text = str(it.get("_title_without_size") or it["title"])[:200]
         ET.SubElement(node, "DESCRIPTION").text = str(it["description"])
-        ET.SubElement(node, "URL").text = str(it["link"])
+        # URL is the same for every size of a colour; URL_SIZE opens the exact size.
+        url = colour_urls.setdefault((group or str(it["id"]), style, str(it.get("color") or "")), str(it["link"]))
+        ET.SubElement(node, "URL").text = url
+        ET.SubElement(node, "URL_SIZE").text = str(it["link"])
         ET.SubElement(node, "IMGURL").text = str(it["image_link"])
         for extra_img in (it.get("additional_image_link") or [])[:5]:
             ET.SubElement(node, "IMGURL_ALTERNATIVE").text = str(extra_img)
         ET.SubElement(node, "PRICE_VAT").text = f"{float(it['_raw_price']):.2f}"
         ET.SubElement(node, "MANUFACTURER").text = str(it["brand"])
-        ET.SubElement(node, "CATEGORYTEXT").text = _glami_category_text(
-            str(it.get("google_product_category") or ""),
-            str(it.get("gender") or "unisex"),
-            str(it.get("age_group") or "adult"),
-            locale,
-        )
-        ET.SubElement(node, "DELIVERY_DATE").text = "0" if it.get("availability") == "in_stock" else "7"
+        ET.SubElement(node, "CATEGORYTEXT").text = _glami_category_text(it, locale)
+        ET.SubElement(node, "DELIVERY_DATE").text = "0"
         # GLAMI spec: params are named exactly "size" and "size_system" in every country.
-        size = str(it.get("size") or "")
-        size = "" if size == "One Size" else size
-        letter_size = bool(re.fullmatch(r"(?:\d?X*[SL]|M)", size, re.I))
+        size, size_system = _glami_size(it)
         for pname, pval in (
             ("size", size),
-            ("size_system", "INT" if letter_size else ("EU" if size else "")),
+            ("size_system", size_system),
             (color_param_name, it.get("color")),
             (mat_param_name, it.get("material")),
         ):
