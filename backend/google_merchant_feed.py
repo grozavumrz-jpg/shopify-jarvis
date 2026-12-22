@@ -35,30 +35,41 @@ PRICE_RE = re.compile(r"^\d+(\.\d{1,2})? [A-Z]{3}$")
 GTIN_RE = re.compile(r"^(\d{8}|\d{12}|\d{13}|\d{14})$")
 
 # keyword -> Google product category (text form of the official taxonomy)
+# Specific accessories & gift cards MUST come BEFORE broad clothing keywords like "top" (which matches "top handle" on backpacks!)
 _CATEGORY_RULES: List[Tuple[Tuple[str, ...], str]] = [
+    (("gift card", "gift-card", "tarjeta regalo", "card cadou"),
+     "Arts & Entertainment > Party & Celebration > Gift Giving > Gift Cards"),
+    (("backpack", "rucksack", "tote", "sling", "belt bag", "gym bag", "day bag", "duffle", "crossbody", "bag", "bolso", "geantă", "geanta", "mochila"),
+     "Apparel & Accessories > Handbags, Wallets & Cases"),
+    (("cap", "hat", "beanie", "gorra", "șapcă", "sapca", "bucket"),
+     "Apparel & Accessories > Clothing Accessories > Hats"),
     (("hoodie", "hoody", "sweatshirt", "crewneck", "sudadera", "hanorac", "jumper", "pullover"),
      "Apparel & Accessories > Clothing > Shirts & Tops"),
     (("t-shirt", "tshirt", "tee", "camiseta", "tricou", "top", "polo", "shirt", "long sleeve"),
      "Apparel & Accessories > Clothing > Shirts & Tops"),
     (("jacket", "windbreaker", "coat", "bomber", "chaqueta", "geacă", "geaca", "parka", "puffer"),
      "Apparel & Accessories > Clothing > Outerwear > Coats & Jackets"),
-    (("jogger", "pants", "trousers", "sweatpants", "pantal", "pantaloni", "shorts"),
+    (("jogger", "pants", "trousers", "sweatpants", "pantal", "pantaloni", "shorts", "leggings"),
      "Apparel & Accessories > Clothing > Pants"),
-    (("cap", "hat", "beanie", "gorra", "șapcă", "sapca", "bucket"),
-     "Apparel & Accessories > Clothing Accessories > Hats"),
-    (("bag", "tote", "backpack", "sling", "bolso", "geantă", "geanta", "mochila"),
-     "Apparel & Accessories > Handbags, Wallets & Cases"),
     (("sock", "calcet", "șosete", "sosete"),
      "Apparel & Accessories > Clothing > Underwear & Socks > Socks"),
 ]
 DEFAULT_CATEGORY = "Apparel & Accessories > Clothing"
 
 
+_AEO_FAQ_RE = re.compile(
+    r"<!--\s*grozavu-aeo-start\s*-->.*?<!--\s*grozavu-aeo-end\s*-->"
+    r"|<section[^>]*grozavu-aeo-faq[^>]*>.*?</section>",
+    flags=re.I | re.S,
+)
+
+
 def _plain_text(val: Optional[str]) -> str:
-    """HTML -> plain text. Returns UNESCAPED text (ElementTree escapes on output)."""
+    """HTML -> plain text. Strips injected storefront AEO FAQ blocks so Shopping descriptions stay crisp."""
     if not val:
         return ""
-    text = re.sub(r"<(br|/p|/li|/h\d)\s*/?>", " ", str(val), flags=re.I)
+    cleaned = _AEO_FAQ_RE.sub(" ", str(val))
+    text = re.sub(r"<(br|/p|/li|/h\d)\s*/?>", " ", cleaned, flags=re.I)
     text = re.sub(r"<[^>]+>", " ", text)
     text = html.unescape(text)
     return re.sub(r"\s+", " ", text).strip()
@@ -356,7 +367,7 @@ def build_feed_items(
         )
         material = _material_for(p)
         positions = _option_positions(p)
-        is_one_size_category = ("Hats" in category) or ("Handbags" in category)
+        is_one_size_category = ("Hats" in category) or ("Handbags" in category) or ("Gift Cards" in category)
         handle = p["handle"]
         variants = [v for v in (p.get("variants") or []) if isinstance(v, dict)]
         if not variants:
@@ -532,9 +543,11 @@ def validate_google_merchant_feed(xml_content: str) -> Dict[str, Any]:
             errors.append(f"{label}: description longer than 5000 characters")
         if not text(it, "gtin") and text(it, "identifier_exists") != "no" and not text(it, "mpn"):
             warnings.append(f"{label}: no gtin/mpn and identifier_exists is not 'no'")
-        for tag in ("gender", "age_group", "color", "size"):
-            if not text(it, tag):
-                warnings.append(f"{label}: apparel attribute <g:{tag}> missing (required in some countries)")
+        cat_txt = (text(it, "google_product_category") or "").lower()
+        if "gift cards" not in cat_txt:
+            for tag in ("gender", "age_group", "color", "size"):
+                if not text(it, tag):
+                    warnings.append(f"{label}: apparel attribute <g:{tag}> missing (required in some countries)")
         grp = text(it, "item_group_id")
         if grp:
             groups[grp] = groups.get(grp, 0) + 1

@@ -1168,6 +1168,232 @@ class ShopifyClient:
             cursor = info.get("endCursor")
         return out
 
+    async def get_shop_markets_and_locales(self) -> Dict[str, Any]:
+        """Read-only snapshot of active Shopify Markets, published locales, and fulfillment locations."""
+        query = """
+        query JarvisMarketsAndLocales {
+          shop { name currencyCode primaryDomain { url host } }
+          shopLocales { locale name primary published }
+          locations(first: 20) { nodes { id legacyResourceId name isActive fulfillsOnlineOrders } }
+          markets(first: 25) {
+            nodes {
+              id name handle enabled primary
+              currencySettings { baseCurrency { currencyCode } localCurrencies }
+              regions(first: 50) { nodes { ... on MarketRegionCountry { code name } } }
+            }
+          }
+        }
+        """
+        res = await self._graphql(query)
+        if not isinstance(res, dict) or res.get("errors"):
+            first = (res.get("errors") or [{}])[0] if isinstance(res, dict) else "unexpected response"
+            raise Exception(f"Shopify GraphQL markets error: {first}")
+        data = res.get("data") or {}
+        locales = [
+            {
+                "locale": str(loc.get("locale") or "").lower(),
+                "name": str(loc.get("name") or ""),
+                "primary": bool(loc.get("primary")),
+                "published": bool(loc.get("published")),
+            }
+            for loc in (data.get("shopLocales") or [])
+            if isinstance(loc, dict)
+        ]
+        markets = []
+        for m in ((data.get("markets") or {}).get("nodes") or []):
+            if not isinstance(m, dict) or not m.get("enabled"):
+                continue
+            cur = (((m.get("currencySettings") or {}).get("baseCurrency") or {}).get("currencyCode")) or "EUR"
+            countries = [
+                str(r.get("code") or "").upper()
+                for r in ((m.get("regions") or {}).get("nodes") or [])
+                if isinstance(r, dict) and r.get("code")
+            ]
+            markets.append({
+                "name": str(m.get("name") or ""),
+                "handle": str(m.get("handle") or ""),
+                "primary": bool(m.get("primary")),
+                "currency": str(cur).upper(),
+                "local_currencies": bool((m.get("currencySettings") or {}).get("localCurrencies")),
+                "countries": countries,
+            })
+        locations = [
+            {
+                "id": str(loc.get("legacyResourceId") or ""),
+                "name": str(loc.get("name") or ""),
+                "active": bool(loc.get("isActive")),
+                "fulfills_online_orders": bool(loc.get("fulfillsOnlineOrders")),
+            }
+            for loc in ((data.get("locations") or {}).get("nodes") or [])
+            if isinstance(loc, dict) and loc.get("isActive")
+        ]
+        return {
+            "shop": data.get("shop") or {},
+            "locales": locales,
+            "published_locales": [l["locale"] for l in locales if l["published"]],
+            "markets": markets,
+            "locations": locations,
+        }
+
+    async def get_product_translations(self, locale: str, max_pages: int = 10) -> Dict[str, Dict[str, str]]:
+        """
+        Fetch Shopify native product translations for a published locale (e.g. 'es', 'ro', 'fr', 'de', 'it').
+        Returns {legacy_product_id: {"title": ..., "body_html": ..., "product_type": ..., "handle": ...}}.
+        """
+        loc = (locale or "").strip().lower()
+        if not loc or loc == "en":
+            return {}
+        query = """
+        query JarvisProductTranslations($cursor: String, $locale: String!) {
+          products(first: 100, after: $cursor, query: "status:active") {
+            pageInfo { hasNextPage endCursor }
+            nodes {
+              legacyResourceId
+              translations(locale: $locale) { key value }
+            }
+          }
+        }
+        """
+        out: Dict[str, Dict[str, str]] = {}
+        cursor: Optional[str] = None
+        for _ in range(max(1, int(max_pages))):
+            res = await self._graphql(query, {"cursor": cursor, "locale": loc})
+            if not isinstance(res, dict) or res.get("errors"):
+                first = (res.get("errors") or [{}])[0] if isinstance(res, dict) else "unexpected response"
+                raise Exception(f"Shopify GraphQL translations({loc}) error: {first}")
+            block = ((res.get("data") or {}).get("products") or {})
+            for node in block.get("nodes") or []:
+                pid = str((node or {}).get("legacyResourceId") or "").strip()
+                if not pid:
+                    continue
+                tmap: Dict[str, str] = {}
+                for t in (node.get("translations") or []):
+                    if isinstance(t, dict) and t.get("key") and t.get("value"):
+                        tmap[str(t["key"])] = str(t["value"])
+                if tmap:
+                    out[pid] = tmap
+            info = block.get("pageInfo") or {}
+            if not info.get("hasNextPage"):
+                break
+            cursor = info.get("endCursor")
+        return out
+
+    async def get_market_contextual_pricing(
+        self, country_code: str, max_pages: int = 12
+    ) -> Dict[str, Dict[str, Any]]:
+        """
+        Fetch real Shopify Markets contextualPricing for every active variant in `country_code`
+        (e.g. 'RO' -> RON, 'GB' -> GBP, 'US' -> USD, 'AU' -> AUD, 'ES' -> EUR).
+        Returns {legacy_variant_id: {"price": "279.00", "compare_at_price": ... | None, "currency": "RON"}}.
+        """
+        cc = re.sub(r"[^A-Z]", "", (country_code or "").strip().upper())
+        if len(cc) != 2:
+            return {}
+        query = f"""
+        query JarvisMarketPricing($cursor: String) {{
+          products(first: 50, after: $cursor, query: "status:active") {{
+            pageInfo {{ hasNextPage endCursor }}
+            nodes {{
+              variants(first: 100) {{
+                nodes {{
+                  legacyResourceId
+                  contextualPricing(context: {{country: {cc}}}) {{
+                    price {{ amount currencyCode }}
+                    compareAtPrice {{ amount currencyCode }}
+                  }}
+                }}
+              }}
+            }}
+          }}
+        }}
+        """
+        out: Dict[str, Dict[str, Any]] = {}
+        cursor: Optional[str] = None
+        for _ in range(max(1, int(max_pages))):
+            res = await self._graphql(query, {"cursor": cursor})
+            if not isinstance(res, dict) or res.get("errors"):
+                first = (res.get("errors") or [{}])[0] if isinstance(res, dict) else "unexpected response"
+                raise Exception(f"Shopify GraphQL contextualPricing({cc}) error: {first}")
+            block = ((res.get("data") or {}).get("products") or {})
+            for pnode in block.get("nodes") or []:
+                for vnode in ((pnode.get("variants") or {}).get("nodes") or []):
+                    vid = str((vnode or {}).get("legacyResourceId") or "").strip()
+                    cp = (vnode or {}).get("contextualPricing") or {}
+                    pr = cp.get("price") or {}
+                    if not vid or not pr.get("amount"):
+                        continue
+                    cmp_pr = cp.get("compareAtPrice") or {}
+                    out[vid] = {
+                        "price": str(pr.get("amount")),
+                        "compare_at_price": str(cmp_pr.get("amount")) if cmp_pr.get("amount") else None,
+                        "currency": str(pr.get("currencyCode") or "EUR").upper(),
+                    }
+            info = block.get("pageInfo") or {}
+            if not info.get("hasNextPage"):
+                break
+            cursor = info.get("endCursor")
+        return out
+
+    async def get_variant_inventory_by_location(
+        self, location_query: str, max_pages: int = 12
+    ) -> Dict[str, int]:
+        """
+        Fetch available quantity per variant at a specific Shopify fulfillment location (matched by id or name).
+        Returns {legacy_variant_id: available_qty}.
+        """
+        target = (location_query or "").strip().lower()
+        if not target:
+            return {}
+        meta = await self.get_shop_markets_and_locales()
+        loc_id = None
+        for loc in meta.get("locations") or []:
+            if loc["id"] == target or target in loc["name"].lower():
+                loc_id = f"gid://shopify/Location/{loc['id']}"
+                break
+        if not loc_id:
+            return {}
+        query = """
+        query JarvisLocationInventory($cursor: String, $locId: ID!) {
+          products(first: 50, after: $cursor, query: "status:active") {
+            pageInfo { hasNextPage endCursor }
+            nodes {
+              variants(first: 100) {
+                nodes {
+                  legacyResourceId
+                  inventoryItem {
+                    inventoryLevel(locationId: $locId) {
+                      quantities(names: ["available"]) { name quantity }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+        """
+        out: Dict[str, int] = {}
+        cursor: Optional[str] = None
+        for _ in range(max(1, int(max_pages))):
+            res = await self._graphql(query, {"cursor": cursor, "locId": loc_id})
+            if not isinstance(res, dict) or res.get("errors"):
+                break
+            block = ((res.get("data") or {}).get("products") or {})
+            for pnode in block.get("nodes") or []:
+                for vnode in ((pnode.get("variants") or {}).get("nodes") or []):
+                    vid = str((vnode or {}).get("legacyResourceId") or "").strip()
+                    lvl = ((vnode.get("inventoryItem") or {}).get("inventoryLevel") or {})
+                    qty = None
+                    for q in (lvl.get("quantities") or []):
+                        if isinstance(q, dict) and q.get("name") == "available":
+                            qty = int(q.get("quantity") or 0)
+                    if vid and qty is not None:
+                        out[vid] = qty
+            info = block.get("pageInfo") or {}
+            if not info.get("hasNextPage"):
+                break
+            cursor = info.get("endCursor")
+        return out
+
     async def get_winback_customer_state(self, email: str, order_id: Any) -> Dict[str, Any]:
         """
         Live Shopify state needed right before a 30-day win-back email (read-only):

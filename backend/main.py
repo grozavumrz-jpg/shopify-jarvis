@@ -1,5 +1,6 @@
 import os
 import re
+import hmac
 import json
 import time
 import uuid
@@ -31,6 +32,14 @@ from cadence_manager import DripCadenceManager
 from mobile_notifier import MobileNotifier
 from post_delivery_service import PostDeliveryService
 from google_merchant_feed import build_google_merchant_xml, build_feed_items, validate_google_merchant_feed
+from multi_channel_feed_engine import (
+    FEED_PRESETS,
+    MARKET_CONFIGS,
+    PRESETS_BY_SLUG,
+    build_localized_feed_items,
+    render_feed_by_format,
+    validate_feed_payload,
+)
 from seo_optimizer import ProductSEOOptimizer
 from deliverability_checker import DeliverabilityChecker
 from store_watchdog import StoreWatchdogAgent
@@ -344,6 +353,10 @@ WEBHOOK_TOPICS = {
     "orders/create": "/webhooks/orders/create",
     "orders/cancelled": "/webhooks/orders/cancelled",
     "app/uninstalled": "/webhooks/app/uninstalled",
+    "products/create": "/webhooks/catalog/sync",
+    "products/update": "/webhooks/catalog/sync",
+    "products/delete": "/webhooks/catalog/sync",
+    "inventory_levels/update": "/webhooks/catalog/sync",
 }
 
 
@@ -2096,6 +2109,15 @@ async def webhook_order_cancelled(request: Request):
     return {"status": "ok"}
 
 
+@app.post("/webhooks/catalog/sync")
+async def webhook_catalog_sync(request: Request):
+    """Real-time feed cache invalidation when a product, price, or stock level changes in Shopify."""
+    shop, _ = await _verified_webhook(request)
+    if shop:
+        _invalidate_feed_caches(shop)
+    return {"status": "ok", "cache_invalidated": bool(shop)}
+
+
 @app.post("/webhooks/customers/data_request")
 async def customer_data_request(request: Request):
     """GDPR: export what Jarvis stores about the customer and send it to the merchant."""
@@ -2690,30 +2712,73 @@ async def billing_callback(shop: str = Query(...), charge_id: Optional[str] = Qu
     return _redirect_page(f"https://admin.shopify.com/store/{shop_sub}/apps/{os.getenv('SHOPIFY_API_KEY', '')}", msg)
 
 
-# ── Google Merchant Center feed (real products only) ──────────────────────────
+# ── Multi-Channel Shopping Feeds (Mulwi Zero-Cost Replacement — Real Shopify Only) ──
 
 _FEED_CACHE: Dict[str, tuple] = {}
+_TRANSLATION_CACHE: Dict[tuple, tuple] = {}
+_PRICING_CACHE: Dict[tuple, tuple] = {}
+_LOCATION_INV_CACHE: Dict[tuple, tuple] = {}
+_MARKETS_META_CACHE: Dict[str, tuple] = {}
 FEED_TTL_SECONDS = 900
+FEED_ACCESS_KEY = (os.getenv("FEED_ACCESS_KEY") or "").strip()
 
 
-async def load_feed_products(shop: str) -> tuple:
-    """Returns (products | None, error | None). Cached 15 min so Google fetches don't hammer Shopify."""
-    cached = _FEED_CACHE.get(shop)
-    if cached and time.time() - cached[0] < FEED_TTL_SECONDS:
-        return cached[1], None
+def _invalidate_feed_caches(shop: str) -> None:
+    _FEED_CACHE.pop(shop, None)
+    _MARKETS_META_CACHE.pop(shop, None)
+    for k in [k for k in _TRANSLATION_CACHE if k[0] == shop]:
+        _TRANSLATION_CACHE.pop(k, None)
+    for k in [k for k in _PRICING_CACHE if k[0] == shop]:
+        _PRICING_CACHE.pop(k, None)
+    for k in [k for k in _LOCATION_INV_CACHE if k[0] == shop]:
+        _LOCATION_INV_CACHE.pop(k, None)
+
+
+def _check_feed_access(request: Request, key: Optional[str]) -> None:
+    """Optional password/token protection when FEED_ACCESS_KEY env var is configured."""
+    if not FEED_ACCESS_KEY:
+        return
+    if key and hmac.compare_digest(key.strip(), FEED_ACCESS_KEY):
+        return
+    auth_hdr = request.headers.get("authorization") or ""
+    if auth_hdr.lower().startswith("basic "):
+        try:
+            import base64
+            decoded = base64.b64decode(auth_hdr.split(" ", 1)[1].strip()).decode("utf-8", errors="ignore")
+            pwd = decoded.split(":", 1)[1] if ":" in decoded else decoded
+            if hmac.compare_digest(pwd, FEED_ACCESS_KEY):
+                return
+        except Exception:
+            pass
+    raise HTTPException(
+        status_code=401,
+        detail="Feed access key required (?key=... or HTTP Basic Auth)",
+        headers={"WWW-Authenticate": 'Basic realm="Maison Grozavu Shopping Feeds"'},
+    )
+
+
+async def _get_shopify_client_for_feed(shop: str) -> tuple:
     if shop == default_shop():
         await ensure_shop_connection()
     record = get_shop_or_404(shop)
     token = record.get("access_token", "")
     if not has_real_token(token):
         return None, "Shopify nu este conectat (token lipsă)"
+    return ShopifyClient(shop, token), None
+
+
+async def load_feed_products(shop: str) -> tuple:
+    """Returns (products | None, error | None). Cached 15 min & invalidated instantly by Shopify webhooks."""
+    cached = _FEED_CACHE.get(shop)
+    if cached and time.time() - cached[0] < FEED_TTL_SECONDS:
+        return cached[1], None
+    client, err = await _get_shopify_client_for_feed(shop)
+    if err or client is None:
+        return None, err
     try:
-        client = ShopifyClient(shop, token)
         getter = getattr(client, "get_active_products", None)
         products = await getter() if getter else await client.get_products(limit=250)
         products = list(products or [])
-        # The owner's Category metafields (Color, Fabric, Target gender, Age group) are the truth
-        # for the Google feed; image/filename guesses are only a fallback when they are missing.
         attrs_fn = getattr(client, "get_category_attributes", None)
         if callable(attrs_fn) and products:
             try:
@@ -2732,26 +2797,617 @@ async def load_feed_products(shop: str) -> tuple:
         return None, f"Nu am putut citi produsele din Shopify: {str(getattr(e, 'detail', e))[:180]}"
 
 
-def _feed_url() -> str:
-    return f"{APP_URL}/feeds/google-merchant.xml"
+async def _load_translations_cached(shop: str, locale: str) -> Dict[str, Dict[str, str]]:
+    loc = (locale or "en").strip().lower()
+    if not loc or loc == "en":
+        return {}
+    ckey = (shop, loc)
+    cached = _TRANSLATION_CACHE.get(ckey)
+    if cached and time.time() - cached[0] < FEED_TTL_SECONDS:
+        return cached[1]
+    client, err = await _get_shopify_client_for_feed(shop)
+    if err or client is None:
+        return {}
+    try:
+        data = await client.get_product_translations(loc)
+        _TRANSLATION_CACHE[ckey] = (time.time(), data)
+        return data
+    except Exception as e:
+        print(f"[Feed] Translations({loc}) warning: {str(e)[:160]}")
+        return {}
+
+
+async def _load_pricing_cached(shop: str, country_code: str) -> Dict[str, Dict[str, Any]]:
+    cc = (country_code or "ES").strip().upper()
+    if cc in ("EU", "ES", "FR", "DE", "IT", "NL"):
+        # Base EUR markets still fetch contextualPricing once if custom market pricing exists
+        pass
+    ckey = (shop, cc)
+    cached = _PRICING_CACHE.get(ckey)
+    if cached and time.time() - cached[0] < FEED_TTL_SECONDS:
+        return cached[1]
+    client, err = await _get_shopify_client_for_feed(shop)
+    if err or client is None:
+        return {}
+    try:
+        data = await client.get_market_contextual_pricing(cc)
+        _PRICING_CACHE[ckey] = (time.time(), data)
+        return data
+    except Exception as e:
+        print(f"[Feed] ContextualPricing({cc}) warning: {str(e)[:160]}")
+        return {}
+
+
+async def _load_location_inventory_cached(shop: str, location: Optional[str]) -> Optional[Dict[str, int]]:
+    loc = (location or "").strip()
+    if not loc:
+        return None
+    ckey = (shop, loc.lower())
+    cached = _LOCATION_INV_CACHE.get(ckey)
+    if cached and time.time() - cached[0] < FEED_TTL_SECONDS:
+        return cached[1]
+    client, err = await _get_shopify_client_for_feed(shop)
+    if err or client is None:
+        return None
+    try:
+        data = await client.get_variant_inventory_by_location(loc)
+        _LOCATION_INV_CACHE[ckey] = (time.time(), data)
+        return data
+    except Exception as e:
+        print(f"[Feed] LocationInventory({loc}) warning: {str(e)[:160]}")
+        return None
+
+
+def _feed_url(path: str = "/feeds/google-merchant.xml") -> str:
+    return f"{APP_URL}{path}"
+
+
+async def _generate_channel_feed(
+    *,
+    shop: str,
+    fmt: str,
+    feed_title: str,
+    market: str = "EU",
+    locale: Optional[str] = None,
+    include_tags: Optional[str] = None,
+    exclude_tags: Optional[str] = None,
+    exclude_out_of_stock: bool = False,
+    exclude_gift_cards: bool = False,
+    location: Optional[str] = None,
+    min_price: Optional[float] = None,
+    max_price: Optional[float] = None,
+    utm_source: Optional[str] = None,
+    utm_medium: Optional[str] = None,
+    utm_campaign: Optional[str] = None,
+) -> tuple:
+    products, error = await load_feed_products(shop)
+    if products is None:
+        return None, None, None, error
+
+    mkey = (market or "EU").strip().upper()
+    mcfg = MARKET_CONFIGS.get(mkey, MARKET_CONFIGS["EU"])
+    eff_locale = (locale or mcfg["locale"] or "en").strip().lower()
+    country_code = mcfg["country"]
+
+    trans_coro = _load_translations_cached(shop, eff_locale)
+    # Fetch real Shopify Markets contextual pricing for non-EUR markets (RON, GBP, USD, AUD, CHF, PLN) or any dedicated market
+    price_coro = _load_pricing_cached(shop, country_code) if mkey not in ("EU",) else asyncio.sleep(0, result={})
+    loc_coro = _load_location_inventory_cached(shop, location)
+    translations, contextual_prices, loc_inv = await asyncio.gather(trans_coro, price_coro, loc_coro)
+
+    vcolors = db.get_visual_colors_map(shop) if hasattr(db, "get_visual_colors_map") else {}
+    items, skipped, meta = build_localized_feed_items(
+        products,
+        market=mkey,
+        locale=eff_locale,
+        shop_domain=BRAND_DOMAIN,
+        brand=BRAND_NAME,
+        visual_colors=vcolors,
+        translations=translations,
+        contextual_prices=contextual_prices or {},
+        location_inventory=loc_inv,
+        include_tags=include_tags.split(",") if include_tags else None,
+        exclude_tags=exclude_tags.split(",") if exclude_tags else None,
+        exclude_out_of_stock=exclude_out_of_stock,
+        exclude_gift_cards=exclude_gift_cards,
+        min_price=min_price,
+        max_price=max_price,
+        utm_source=utm_source,
+        utm_medium=utm_medium,
+        utm_campaign=utm_campaign,
+    )
+    payload = render_feed_by_format(
+        fmt,
+        items,
+        store_name=BRAND_NAME,
+        shop_domain=BRAND_DOMAIN,
+        feed_title=feed_title,
+        locale=eff_locale,
+        meta=meta,
+    )
+    return payload, meta, skipped, None
 
 
 @app.get("/api/google/feed.xml")
 @app.get("/feeds/google-merchant.xml")
-async def get_google_merchant_feed(shop: Optional[str] = Query(None)):
-    """Public RSS 2.0 product feed for Google Merchant Center. 503 (never fake products) when Shopify is unreachable."""
+@app.get("/feeds/google-shopping-en.xml")
+async def get_google_merchant_feed(
+    request: Request,
+    shop: Optional[str] = Query(None),
+    market: str = Query("EU"),
+    locale: Optional[str] = Query(None),
+    include_tags: Optional[str] = Query(None),
+    exclude_tags: Optional[str] = Query(None),
+    exclude_out_of_stock: bool = Query(False),
+    location: Optional[str] = Query(None),
+    utm_source: Optional[str] = Query("google"),
+    utm_medium: Optional[str] = Query("shopping"),
+    utm_campaign: Optional[str] = Query("gmc_eu"),
+    key: Optional[str] = Query(None),
+):
+    """Public RSS 2.0 Master Google Merchant feed (replaces Mulwi Google Shopping XML Feed)."""
+    _check_feed_access(request, key)
     clean = normalize_shop(shop) if shop else default_shop()
     if not clean:
         raise HTTPException(400, "invalid_shop_domain")
-    products, error = await load_feed_products(clean)
-    if products is None:
+    payload, _, _, error = await _generate_channel_feed(
+        shop=clean,
+        fmt="xml",
+        feed_title=f"Google Shopping ({market.upper()})",
+        market=market,
+        locale=locale,
+        include_tags=include_tags,
+        exclude_tags=exclude_tags,
+        exclude_out_of_stock=exclude_out_of_stock,
+        location=location,
+        utm_source=utm_source,
+        utm_medium=utm_medium,
+        utm_campaign=utm_campaign,
+    )
+    if payload is None:
         return Response(content=f"Feed temporarily unavailable: {error}", status_code=503,
                         media_type="text/plain; charset=utf-8", headers={"Retry-After": "3600"})
-    vcolors = db.get_visual_colors_map(clean) if hasattr(db, "get_visual_colors_map") else {}
-    xml_content = build_google_merchant_xml(products=products, shop_domain=BRAND_DOMAIN,
-                                            store_name=BRAND_NAME, currency=FEED_CURRENCY,
-                                            visual_colors=vcolors)
-    return Response(content=xml_content, media_type="application/xml; charset=utf-8")
+    return Response(content=payload, media_type="application/xml; charset=utf-8")
+
+
+@app.get("/feeds/google-shopping-{market_code}.xml")
+async def get_google_shopping_market_feed(
+    market_code: str,
+    request: Request,
+    shop: Optional[str] = Query(None),
+    locale: Optional[str] = Query(None),
+    include_tags: Optional[str] = Query(None),
+    exclude_tags: Optional[str] = Query(None),
+    exclude_out_of_stock: bool = Query(False),
+    location: Optional[str] = Query(None),
+    key: Optional[str] = Query(None),
+):
+    """Localized & market-priced Google Shopping XML feed for any country (es, ro, fr, de, it, uk, us, au, ch, pl, nl)."""
+    _check_feed_access(request, key)
+    mkey = market_code.strip().upper()
+    if mkey not in MARKET_CONFIGS:
+        raise HTTPException(404, f"Unsupported market '{market_code}'. Available: {', '.join(sorted(MARKET_CONFIGS))}")
+    clean = normalize_shop(shop) if shop else default_shop()
+    if not clean:
+        raise HTTPException(400, "invalid_shop_domain")
+    payload, _, _, error = await _generate_channel_feed(
+        shop=clean,
+        fmt="xml",
+        feed_title=f"Google Shopping {mkey} ({MARKET_CONFIGS[mkey]['label']})",
+        market=mkey,
+        locale=locale,
+        include_tags=include_tags,
+        exclude_tags=exclude_tags,
+        exclude_out_of_stock=exclude_out_of_stock,
+        location=location,
+        utm_source="google",
+        utm_medium="shopping",
+        utm_campaign=f"gmc_{mkey.lower()}",
+    )
+    if payload is None:
+        return Response(content=f"Feed temporarily unavailable: {error}", status_code=503,
+                        media_type="text/plain; charset=utf-8", headers={"Retry-After": "3600"})
+    return Response(content=payload, media_type="application/xml; charset=utf-8")
+
+
+@app.get("/feeds/meta-catalog.csv")
+@app.get("/feeds/instagram.csv")
+async def get_meta_instagram_feed(
+    request: Request,
+    shop: Optional[str] = Query(None),
+    market: str = Query("EU"),
+    locale: Optional[str] = Query(None),
+    include_tags: Optional[str] = Query(None),
+    exclude_tags: Optional[str] = Query(None),
+    exclude_out_of_stock: bool = Query(False),
+    location: Optional[str] = Query(None),
+    key: Optional[str] = Query(None),
+):
+    """Meta / Instagram & Facebook Commerce Manager CSV feed (replaces Mulwi Instagram CSV)."""
+    _check_feed_access(request, key)
+    clean = normalize_shop(shop) if shop else default_shop()
+    if not clean:
+        raise HTTPException(400, "invalid_shop_domain")
+    payload, _, _, error = await _generate_channel_feed(
+        shop=clean,
+        fmt="meta_csv",
+        feed_title="Meta / Instagram Catalog",
+        market=market,
+        locale=locale,
+        include_tags=include_tags,
+        exclude_tags=exclude_tags,
+        exclude_out_of_stock=exclude_out_of_stock,
+        exclude_gift_cards=True,
+        location=location,
+        utm_source="instagram",
+        utm_medium="shopping",
+        utm_campaign=f"meta_{market.lower()}",
+    )
+    if payload is None:
+        return Response(content=f"Feed temporarily unavailable: {error}", status_code=503,
+                        media_type="text/plain; charset=utf-8", headers={"Retry-After": "3600"})
+    return Response(
+        content=payload,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'inline; filename="maison-grozavu-meta-catalog.csv"'},
+    )
+
+
+@app.get("/feeds/pinterest.xml")
+async def get_pinterest_catalog_feed(
+    request: Request,
+    shop: Optional[str] = Query(None),
+    market: str = Query("EU"),
+    locale: Optional[str] = Query(None),
+    include_tags: Optional[str] = Query(None),
+    exclude_tags: Optional[str] = Query(None),
+    exclude_out_of_stock: bool = Query(False),
+    location: Optional[str] = Query(None),
+    key: Optional[str] = Query(None),
+):
+    """Pinterest Shopping Catalog XML feed (replaces Mulwi Pinterest XML with 0 QC warnings)."""
+    _check_feed_access(request, key)
+    clean = normalize_shop(shop) if shop else default_shop()
+    if not clean:
+        raise HTTPException(400, "invalid_shop_domain")
+    payload, _, _, error = await _generate_channel_feed(
+        shop=clean,
+        fmt="xml",
+        feed_title="Pinterest Shopping Catalog",
+        market=market,
+        locale=locale,
+        include_tags=include_tags,
+        exclude_tags=exclude_tags,
+        exclude_out_of_stock=exclude_out_of_stock,
+        exclude_gift_cards=True,
+        location=location,
+        utm_source="pinterest",
+        utm_medium="shopping",
+        utm_campaign=f"pinterest_{market.lower()}",
+    )
+    if payload is None:
+        return Response(content=f"Feed temporarily unavailable: {error}", status_code=503,
+                        media_type="text/plain; charset=utf-8", headers={"Retry-After": "3600"})
+    return Response(content=payload, media_type="application/xml; charset=utf-8")
+
+
+@app.get("/feeds/tiktok-catalog.csv")
+async def get_tiktok_catalog_feed(
+    request: Request,
+    shop: Optional[str] = Query(None),
+    market: str = Query("EU"),
+    locale: Optional[str] = Query(None),
+    include_tags: Optional[str] = Query(None),
+    exclude_tags: Optional[str] = Query(None),
+    exclude_out_of_stock: bool = Query(False),
+    location: Optional[str] = Query(None),
+    key: Optional[str] = Query(None),
+):
+    """TikTok Shop & Dynamic Product Ads Catalog CSV feed."""
+    _check_feed_access(request, key)
+    clean = normalize_shop(shop) if shop else default_shop()
+    if not clean:
+        raise HTTPException(400, "invalid_shop_domain")
+    payload, _, _, error = await _generate_channel_feed(
+        shop=clean,
+        fmt="tiktok_csv",
+        feed_title="TikTok Catalog",
+        market=market,
+        locale=locale,
+        include_tags=include_tags,
+        exclude_tags=exclude_tags,
+        exclude_out_of_stock=exclude_out_of_stock,
+        exclude_gift_cards=True,
+        location=location,
+        utm_source="tiktok",
+        utm_medium="shopping",
+        utm_campaign=f"tiktok_{market.lower()}",
+    )
+    if payload is None:
+        return Response(content=f"Feed temporarily unavailable: {error}", status_code=503,
+                        media_type="text/plain; charset=utf-8", headers={"Retry-After": "3600"})
+    return Response(
+        content=payload,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'inline; filename="maison-grozavu-tiktok-catalog.csv"'},
+    )
+
+
+@app.get("/feeds/microsoft-shopping.xml")
+async def get_microsoft_shopping_feed(
+    request: Request,
+    shop: Optional[str] = Query(None),
+    market: str = Query("EU"),
+    locale: Optional[str] = Query(None),
+    include_tags: Optional[str] = Query(None),
+    exclude_tags: Optional[str] = Query(None),
+    exclude_out_of_stock: bool = Query(False),
+    location: Optional[str] = Query(None),
+    key: Optional[str] = Query(None),
+):
+    """Microsoft / Bing Merchant Center Shopping XML feed."""
+    _check_feed_access(request, key)
+    clean = normalize_shop(shop) if shop else default_shop()
+    if not clean:
+        raise HTTPException(400, "invalid_shop_domain")
+    payload, _, _, error = await _generate_channel_feed(
+        shop=clean,
+        fmt="xml",
+        feed_title=f"Microsoft Shopping ({market.upper()})",
+        market=market,
+        locale=locale,
+        include_tags=include_tags,
+        exclude_tags=exclude_tags,
+        exclude_out_of_stock=exclude_out_of_stock,
+        location=location,
+        utm_source="bing",
+        utm_medium="shopping",
+        utm_campaign=f"bing_{market.lower()}",
+    )
+    if payload is None:
+        return Response(content=f"Feed temporarily unavailable: {error}", status_code=503,
+                        media_type="text/plain; charset=utf-8", headers={"Retry-After": "3600"})
+    return Response(content=payload, media_type="application/xml; charset=utf-8")
+
+
+@app.get("/feeds/glami-{market_code}.xml")
+async def get_glami_fashion_feed(
+    market_code: str,
+    request: Request,
+    shop: Optional[str] = Query(None),
+    include_tags: Optional[str] = Query(None),
+    exclude_tags: Optional[str] = Query(None),
+    location: Optional[str] = Query(None),
+    key: Optional[str] = Query(None),
+):
+    """GLAMI fashion aggregator XML (<SHOP><SHOPITEM>) for Romania (ro) and Spain (es)."""
+    _check_feed_access(request, key)
+    mkey = market_code.strip().upper()
+    if mkey not in ("RO", "ES", "FR", "DE", "IT"):
+        raise HTTPException(404, f"Unsupported GLAMI market '{market_code}'. Use ro, es, fr, de, or it.")
+    clean = normalize_shop(shop) if shop else default_shop()
+    if not clean:
+        raise HTTPException(400, "invalid_shop_domain")
+    payload, _, _, error = await _generate_channel_feed(
+        shop=clean,
+        fmt="glami_xml",
+        feed_title=f"GLAMI {mkey}",
+        market=mkey,
+        include_tags=include_tags,
+        exclude_tags=exclude_tags,
+        exclude_out_of_stock=True,
+        exclude_gift_cards=True,
+        location=location,
+        utm_source="glami",
+        utm_medium="cpc",
+        utm_campaign=f"glami_{mkey.lower()}",
+    )
+    if payload is None:
+        return Response(content=f"Feed temporarily unavailable: {error}", status_code=503,
+                        media_type="text/plain; charset=utf-8", headers={"Retry-After": "3600"})
+    return Response(content=payload, media_type="application/xml; charset=utf-8")
+
+
+@app.get("/feeds/ai-commerce.json")
+async def get_ai_commerce_feed(
+    request: Request,
+    shop: Optional[str] = Query(None),
+    market: str = Query("EU"),
+    locale: Optional[str] = Query(None),
+    include_tags: Optional[str] = Query(None),
+    exclude_tags: Optional[str] = Query(None),
+    exclude_out_of_stock: bool = Query(False),
+    key: Optional[str] = Query(None),
+):
+    """2026 OpenAI / ChatGPT & Perplexity Agentic Shopping structured JSON feed."""
+    _check_feed_access(request, key)
+    clean = normalize_shop(shop) if shop else default_shop()
+    if not clean:
+        raise HTTPException(400, "invalid_shop_domain")
+    payload, _, _, error = await _generate_channel_feed(
+        shop=clean,
+        fmt="ai_json",
+        feed_title="AI Commerce Feed",
+        market=market,
+        locale=locale,
+        include_tags=include_tags,
+        exclude_tags=exclude_tags,
+        exclude_out_of_stock=exclude_out_of_stock,
+        utm_source="chatgpt",
+        utm_medium="ai_shopping",
+        utm_campaign=f"ai_{market.lower()}",
+    )
+    if payload is None:
+        return Response(content=f"Feed temporarily unavailable: {error}", status_code=503,
+                        media_type="text/plain; charset=utf-8", headers={"Retry-After": "3600"})
+    return Response(content=payload, media_type="application/json; charset=utf-8")
+
+
+@app.get("/api/feeds/catalog")
+async def get_feeds_catalog(shop: Optional[str] = Query(None)):
+    """Directory of all 16 live multi-channel feeds, active Shopify markets, languages, and locations."""
+    clean = normalize_shop(shop) if shop else default_shop()
+    meta_info: Dict[str, Any] = {}
+    if clean:
+        cached = _MARKETS_META_CACHE.get(clean)
+        if cached and time.time() - cached[0] < FEED_TTL_SECONDS:
+            meta_info = cached[1]
+        else:
+            client, err = await _get_shopify_client_for_feed(clean)
+            if client and not err:
+                try:
+                    meta_info = await client.get_shop_markets_and_locales()
+                    _MARKETS_META_CACHE[clean] = (time.time(), meta_info)
+                except Exception as e:
+                    print(f"[FeedCatalog] markets metadata warning: {str(e)[:140]}")
+    feeds_out = []
+    for p in FEED_PRESETS:
+        mcfg = MARKET_CONFIGS.get(p["market"], MARKET_CONFIGS["EU"])
+        feeds_out.append({
+            **p,
+            "url": _feed_url(p["path"]),
+            "alias_urls": [_feed_url(a) for a in p.get("aliases", [])],
+            "currency": mcfg["currency"],
+            "market_label": mcfg["label"],
+        })
+    return {
+        "brand": BRAND_NAME,
+        "domain": BRAND_DOMAIN,
+        "password_protected": bool(FEED_ACCESS_KEY),
+        "total_feeds": len(feeds_out),
+        "core_mulwi_replacements": [f for f in feeds_out if f["tier"] == "core"],
+        "expansion_feeds": [f for f in feeds_out if f["tier"] == "expansion"],
+        "feeds": feeds_out,
+        "shopify_published_locales": meta_info.get("published_locales") or ["en", "es", "ro", "fr", "de", "it"],
+        "shopify_markets": meta_info.get("markets") or [],
+        "shopify_locations": meta_info.get("locations") or [],
+    }
+
+
+@app.get("/api/feeds/health")
+async def get_feeds_health(
+    shop: Optional[str] = Query(None),
+    slugs: Optional[str] = Query(None),
+):
+    """Live QC Health Audit across feeds (default: all 5 core Mulwi replacements + TikTok, GLAMI RO, AI Commerce)."""
+    clean = normalize_shop(shop) if shop else default_shop()
+    if not clean:
+        raise HTTPException(400, "invalid_shop_domain")
+    target_slugs = (
+        [s.strip() for s in slugs.split(",") if s.strip()]
+        if slugs
+        else ["google-merchant", "google-shopping-es", "google-shopping-ro", "meta-catalog", "pinterest",
+              "tiktok-catalog", "glami-ro", "ai-commerce"]
+    )
+    results = []
+    all_valid = True
+    total_errors = 0
+    total_warnings = 0
+    for slug in target_slugs:
+        preset = PRESETS_BY_SLUG.get(slug)
+        if not preset:
+            continue
+        payload, meta, skipped, err = await _generate_channel_feed(
+            shop=clean,
+            fmt=preset["format"],
+            feed_title=preset["name"],
+            market=preset["market"],
+            locale=preset["locale"],
+            exclude_out_of_stock=bool(preset.get("exclude_out_of_stock", False)),
+            exclude_gift_cards=bool(preset.get("exclude_gift_cards", False)),
+            utm_source=preset.get("utm_source"),
+            utm_medium=preset.get("utm_medium"),
+            utm_campaign=preset.get("utm_campaign"),
+        )
+        if payload is None:
+            all_valid = False
+            total_errors += 1
+            results.append({"slug": slug, "name": preset["name"], "url": _feed_url(preset["path"]), "valid": False, "error": err})
+            continue
+        val = validate_feed_payload(preset["format"], payload)
+        if not val.get("valid"):
+            all_valid = False
+        total_errors += len(val.get("errors") or [])
+        total_warnings += int(val.get("warnings_count") or 0)
+        results.append({
+            "slug": slug,
+            "name": preset["name"],
+            "channel": preset["channel"],
+            "format": preset["format"],
+            "url": _feed_url(preset["path"]),
+            "market": (meta or {}).get("market"),
+            "locale": (meta or {}).get("locale"),
+            "currency": (meta or {}).get("currency"),
+            "translated_products": (meta or {}).get("translated_products", 0),
+            "market_priced_variants": (meta or {}).get("market_priced_variants", 0),
+            "valid": val.get("valid"),
+            "items_count": val.get("items_count", 0),
+            "product_groups": val.get("product_groups", 0),
+            "errors_count": len(val.get("errors") or []),
+            "warnings_count": int(val.get("warnings_count") or 0),
+            "errors": (val.get("errors") or [])[:10],
+            "warnings": (val.get("warnings") or [])[:10],
+            "replaces_mulwi": preset.get("replaces_mulwi"),
+        })
+    return {
+        "healthy": all_valid and total_errors == 0,
+        "feeds_checked": len(results),
+        "total_errors": total_errors,
+        "total_warnings": total_warnings,
+        "results": results,
+    }
+
+
+@app.get("/feeds", response_class=HTMLResponse)
+async def feeds_studio_dashboard():
+    """Executive Maison Grozavu Multi-Channel Feed Studio (live copy-paste URLs + QC status)."""
+    core_rows = []
+    exp_rows = []
+    for p in FEED_PRESETS:
+        mcfg = MARKET_CONFIGS.get(p["market"], MARKET_CONFIGS["EU"])
+        full_url = _feed_url(p["path"])
+        badge = f"Replaces: {p['replaces_mulwi']}" if p.get("replaces_mulwi") else "Expansion"
+        row_html = f"""
+        <tr>
+          <td><strong>{p['name']}</strong><div class="sub">{badge}</div></td>
+          <td><span class="tag">{p['format'].upper()}</span></td>
+          <td>{mcfg['label']}</td>
+          <td><code class="url">{full_url}</code></td>
+          <td class="acts">
+            <button onclick="navigator.clipboard.writeText('{full_url}');this.textContent='Copied!';setTimeout(()=>this.textContent='Copy URL',1500)">Copy URL</button>
+            <a href="{p['path']}" target="_blank">Open</a>
+          </td>
+        </tr>"""
+        if p["tier"] == "core":
+            core_rows.append(row_html)
+        else:
+            exp_rows.append(row_html)
+    return HTMLResponse(f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{BRAND_NAME} — Multi-Channel Feed Studio</title>
+<style>
+body{{margin:0;background:#0d0d0d;color:#f3efe8;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;padding:32px;}}
+.wrap{{max-width:1180px;margin:0 auto;}}
+h1{{font-weight:500;letter-spacing:.08em;text-transform:uppercase;font-size:22px;margin:0 0 6px;color:#e6d5b8;}}
+p.lead{{color:#a7a196;margin:0 0 28px;font-size:14px;}}
+h2{{font-size:13px;text-transform:uppercase;letter-spacing:.12em;color:#c9b48d;margin:28px 0 12px;}}
+table{{width:100%;border-collapse:collapse;background:#151515;border:1px solid #262421;border-radius:10px;overflow:hidden;}}
+th,td{{padding:12px 14px;text-align:left;border-bottom:1px solid #22201d;font-size:13px;}}
+th{{background:#1b1a18;color:#a7a196;font-weight:500;font-size:11px;text-transform:uppercase;letter-spacing:.08em;}}
+.sub{{font-size:11px;color:#8e887d;margin-top:3px;}}
+.tag{{background:#24211d;border:1px solid #3c362c;color:#e6d5b8;padding:3px 8px;border-radius:999px;font-size:11px;}}
+code.url{{font-size:11.5px;color:#d6d0c4;word-break:break-all;}}
+.acts{{white-space:nowrap;display:flex;gap:8px;align-items:center;}}
+button,a{{background:#e6d5b8;color:#111;border:0;padding:6px 11px;border-radius:6px;font-size:12px;font-weight:600;cursor:pointer;text-decoration:none;}}
+a{{background:#24221f;color:#e6d5b8;border:1px solid #3a352d;}}
+</style></head><body><div class="wrap">
+<h1>{BRAND_NAME} · Multi-Channel Feed Studio</h1>
+<p class="lead">Live 24/7 Shopify-synced Shopping Feeds · 0 EUR/month · Real Shopify Markets Pricing & Native Translations · Instant Webhook Sync · <a href="/api/feeds/health" target="_blank">Run Live QC Audit</a></p>
+<h2>1 · Direct Mulwi Replacements (5 Active Channels)</h2>
+<table><thead><tr><th>Feed</th><th>Format</th><th>Market / Currency</th><th>Live Public URL</th><th>Actions</th></tr></thead><tbody>{''.join(core_rows)}</tbody></table>
+<h2>2 · European, Global & AI-Commerce Expansion Feeds (11 Channels)</h2>
+<table><thead><tr><th>Feed</th><th>Format</th><th>Market / Currency</th><th>Live Public URL</th><th>Actions</th></tr></thead><tbody>{''.join(exp_rows)}</tbody></table>
+</div></body></html>""")
 
 
 @app.get("/api/google/feed-validation")
