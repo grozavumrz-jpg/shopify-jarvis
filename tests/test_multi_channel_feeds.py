@@ -55,6 +55,14 @@ class FeedEngineTests(unittest.TestCase):
         self.assertEqual(titles[1], "Grozavu Tee")
         self.assertEqual(titles[2], "x" * 150)
 
+    def test_glami_size_rules(self):
+        root = ET.fromstring(render_feed_by_format("glami_xml", self.items(), locale="ro").encode())
+        node = root.find("SHOPITEM")
+        params = {p.findtext("PARAM_NAME"): p.findtext("VAL") for p in node.findall("PARAM")}
+        self.assertEqual((params["size"], params["size_system"]), ("S", "INT"))
+        self.assertEqual(node.findtext("PRODUCTNAME"), "Heavy Tee - Black")
+        self.assertIn(node.findtext("CATEGORYTEXT").split(" | ")[0], ("Bărbați", "Femei", "Copii"))
+
 
 class FeedCacheTests(unittest.TestCase):
     PARAMS = dict(shop=SHOP, fmt="xml", feed_title="T", market="EU")

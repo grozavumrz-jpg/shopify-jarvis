@@ -360,25 +360,25 @@ def _glami_category_text(category: str, gender: str, age_group: str, locale: str
     if locale == "ro":
         who = "Copii" if age_group == "kids" else ("Femei" if gender == "female" else "Bărbați")
         if "handbags" in cat:
-            return f"Glami.ro | {who} | Genți și rucsacuri"
+            return f"{who} | Genți și rucsacuri"
         if "hats" in cat:
-            return f"Glami.ro | {who} | Accesorii | Șepci și căciuli"
+            return f"{who} | Accesorii | Șepci și căciuli"
         if "outerwear" in cat or "jackets" in cat:
-            return f"Glami.ro | {who} | Îmbrăcăminte | Geci și jachete"
+            return f"{who} | Îmbrăcăminte | Geci și jachete"
         if "pants" in cat:
-            return f"Glami.ro | {who} | Îmbrăcăminte | Pantaloni"
-        return f"Glami.ro | {who} | Îmbrăcăminte | Tricouri și hanorace"
+            return f"{who} | Îmbrăcăminte | Pantaloni"
+        return f"{who} | Îmbrăcăminte | Tricouri și hanorace"
     # Spanish default
     who = "Niños" if age_group == "kids" else ("Mujer" if gender == "female" else "Hombre")
     if "handbags" in cat:
-        return f"Glami.es | {who} | Bolsos y mochilas"
+        return f"{who} | Bolsos y mochilas"
     if "hats" in cat:
-        return f"Glami.es | {who} | Accesorios | Gorras y gorros"
+        return f"{who} | Accesorios | Gorras y gorros"
     if "outerwear" in cat or "jackets" in cat:
-        return f"Glami.es | {who} | Ropa | Chaquetas y abrigos"
+        return f"{who} | Ropa | Chaquetas y abrigos"
     if "pants" in cat:
-        return f"Glami.es | {who} | Ropa | Pantalones"
-    return f"Glami.es | {who} | Ropa | Camisetas y sudaderas"
+        return f"{who} | Ropa | Pantalones"
+    return f"{who} | Ropa | Camisetas y sudaderas"
 
 
 def _fb_product_category(category: str) -> str:
@@ -601,6 +601,7 @@ def build_localized_feed_items(
             item: Dict[str, Any] = {
                 "id": vid,
                 "title": item_title[:150],
+                "_title_without_size": f"{title} - {variant_colour}" if variant_colour else title,
                 "description": description[:5000],
                 "link": link,
                 "image_link": image,
@@ -753,7 +754,6 @@ def render_tiktok_catalog_csv(items: List[Dict[str, Any]]) -> str:
 def render_glami_xml(items: List[Dict[str, Any]], *, locale: str = "ro") -> str:
     """Official GLAMI (<SHOP><SHOPITEM>) fashion marketplace XML (RO & ES)."""
     root = ET.Element("SHOP")
-    size_param_name = "Mărime" if locale == "ro" else "Talla"
     color_param_name = "Culoare" if locale == "ro" else "Color"
     mat_param_name = "Material" if locale == "ro" else "Material"
 
@@ -762,7 +762,7 @@ def render_glami_xml(items: List[Dict[str, Any]], *, locale: str = "ro") -> str:
         ET.SubElement(node, "ITEM_ID").text = str(it["id"])
         if it.get("item_group_id"):
             ET.SubElement(node, "ITEMGROUP_ID").text = str(it["item_group_id"])
-        ET.SubElement(node, "PRODUCTNAME").text = str(it["title"])
+        ET.SubElement(node, "PRODUCTNAME").text = str(it.get("_title_without_size") or it["title"])[:200]
         ET.SubElement(node, "DESCRIPTION").text = str(it["description"])
         ET.SubElement(node, "URL").text = str(it["link"])
         ET.SubElement(node, "IMGURL").text = str(it["image_link"])
@@ -777,8 +777,13 @@ def render_glami_xml(items: List[Dict[str, Any]], *, locale: str = "ro") -> str:
             locale,
         )
         ET.SubElement(node, "DELIVERY_DATE").text = "0" if it.get("availability") == "in_stock" else "7"
+        # GLAMI spec: params are named exactly "size" and "size_system" in every country.
+        size = str(it.get("size") or "")
+        size = "" if size == "One Size" else size
+        letter_size = bool(re.fullmatch(r"(?:\d?X*[SL]|M)", size, re.I))
         for pname, pval in (
-            (size_param_name, it.get("size")),
+            ("size", size),
+            ("size_system", "INT" if letter_size else ("EU" if size else "")),
             (color_param_name, it.get("color")),
             (mat_param_name, it.get("material")),
         ):
