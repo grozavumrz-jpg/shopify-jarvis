@@ -16,7 +16,6 @@ import io
 import json
 import os
 import re
-import xml.dom.minidom
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -440,7 +439,8 @@ def build_localized_feed_items(
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, str]], Dict[str, Any]]:
     """
     Build normalized, localized, market-priced variant items for any channel.
-    Preserves exact `shopify_{pid}_{vid}` IDs so Google Merchant Center history is never reset.
+    IDs are the bare Shopify variant ID (and bare product ID for the group): the format already used
+    by the existing Google Merchant Center and Meta catalogs, so re-pointing a source never duplicates items.
     """
     mkey = (market or "EU").strip().upper()
     mcfg = MARKET_CONFIGS.get(mkey, MARKET_CONFIGS["EU"])
@@ -537,6 +537,10 @@ def build_localized_feed_items(
                 compare_at = _price(cp.get("compare_at_price"))
                 currency = str(cp.get("currency") or default_currency).upper()
                 market_priced_count += 1
+            elif price_map and default_currency != "EUR":
+                # Never label the store's EUR price with another currency.
+                skipped.append({"product": title, "reason": f"variant {vid or '?'} has no {default_currency} price"})
+                continue
             else:
                 price = _price(v.get("price"))
                 compare_at = _price(v.get("compare_at_price"))
@@ -595,7 +599,7 @@ def build_localized_feed_items(
             on_sale = bool(compare_at and compare_at > price)
 
             item: Dict[str, Any] = {
-                "id": f"shopify_{pid}_{vid}" if multi else f"shopify_{pid}",
+                "id": vid,
                 "title": item_title[:150],
                 "description": description[:5000],
                 "link": link,
@@ -623,7 +627,7 @@ def build_localized_feed_items(
             else:
                 item["price"] = f"{price:.2f} {currency}"
             if multi:
-                item["item_group_id"] = f"shopify_{pid}"
+                item["item_group_id"] = pid
             if color:
                 item["color"] = color[:100]
             if size:
@@ -654,6 +658,22 @@ def build_localized_feed_items(
 
 # ── Format Renderers ──────────────────────────────────────────────────────────
 
+_XML_ILLEGAL_RE = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
+
+
+def _to_xml_text(root: ET.Element) -> str:
+    """Indented XML without minidom, which needs hundreds of MB for a 6 MB feed (Render free has 512 MB)."""
+    ET.indent(root, space="  ")
+    return '<?xml version="1.0" encoding="utf-8"?>\n' + _XML_ILLEGAL_RE.sub("", ET.tostring(root, encoding="unicode")) + "\n"
+
+
+def _title_with_brand(title: str, brand: str) -> str:
+    """Append the brand to the listing title when it is missing and fits Google's 150-character limit."""
+    if not brand or brand.lower() in title.lower():
+        return title
+    out = f"{title} | {brand}"
+    return out if len(out) <= 150 else title
+
 def render_google_rss_xml(
     items: List[Dict[str, Any]],
     *,
@@ -674,7 +694,8 @@ def render_google_rss_xml(
         "google_product_category", "product_type", "gender", "age_group", "color", "size", "material",
         "custom_label_0", "custom_label_1", "custom_label_2", "custom_label_3", "custom_label_4",
     ]
-    for data in items:
+    for raw in items:
+        data = {**raw, "title": _title_with_brand(str(raw.get("title") or ""), str(raw.get("brand") or ""))}
         node = ET.SubElement(channel, "item")
         for key in order:
             if key not in data or data[key] in (None, ""):
@@ -683,10 +704,7 @@ def render_google_rss_xml(
             for value in values:
                 ET.SubElement(node, f"{{{G_NS}}}{key}").text = str(value)
 
-    rough = ET.tostring(root, "utf-8")
-    if b"xmlns:g=" not in rough:
-        rough = rough.replace(b"<rss ", f'<rss xmlns:g="{G_NS}" '.encode(), 1)
-    return xml.dom.minidom.parseString(rough).toprettyxml(indent="  ", encoding="utf-8").decode("utf-8")
+    return _to_xml_text(root)
 
 
 def render_meta_catalog_csv(items: List[Dict[str, Any]]) -> str:
@@ -769,8 +787,7 @@ def render_glami_xml(items: List[Dict[str, Any]], *, locale: str = "ro") -> str:
                 ET.SubElement(pnode, "PARAM_NAME").text = pname
                 ET.SubElement(pnode, "VAL").text = str(pval)
 
-    rough = ET.tostring(root, "utf-8")
-    return xml.dom.minidom.parseString(rough).toprettyxml(indent="  ", encoding="utf-8").decode("utf-8")
+    return _to_xml_text(root)
 
 
 def render_ai_commerce_json(

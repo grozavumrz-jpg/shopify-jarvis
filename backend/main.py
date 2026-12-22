@@ -1,5 +1,6 @@
 import os
 import re
+import gzip
 import hmac
 import json
 import time
@@ -2720,11 +2721,31 @@ _PRICING_CACHE: Dict[tuple, tuple] = {}
 _LOCATION_INV_CACHE: Dict[tuple, tuple] = {}
 _MARKETS_META_CACHE: Dict[str, tuple] = {}
 FEED_TTL_SECONDS = 900
+# Finished feeds, gzip-compressed (~6 MB each uncompressed). The last good copy is kept so a channel
+# fetching during a Shopify outage gets slightly old data instead of an error.
+_PAYLOAD_CACHE: Dict[tuple, Dict[str, Any]] = {}
+_PAYLOAD_CACHE_MAX = 40
+FEED_STALE_MAX_SECONDS = 48 * 3600
+_FEED_BUILD_LOCKS: Dict[int, asyncio.Lock] = {}
+
+
+def _feed_build_lock() -> asyncio.Lock:
+    """One feed is built at a time: parallel builds exhaust the memory of the free instance."""
+    loop_id = id(asyncio.get_running_loop())
+    if loop_id not in _FEED_BUILD_LOCKS:
+        _FEED_BUILD_LOCKS.clear()
+        _FEED_BUILD_LOCKS[loop_id] = asyncio.Lock()
+    return _FEED_BUILD_LOCKS[loop_id]
+
+
 FEED_ACCESS_KEY = (os.getenv("FEED_ACCESS_KEY") or "").strip()
 
 
 def _invalidate_feed_caches(shop: str) -> None:
     _FEED_CACHE.pop(shop, None)
+    for k, entry in _PAYLOAD_CACHE.items():
+        if k[0] == shop:
+            entry["fresh"] = False
     _MARKETS_META_CACHE.pop(shop, None)
     for k in [k for k in _TRANSLATION_CACHE if k[0] == shop]:
         _TRANSLATION_CACHE.pop(k, None)
@@ -2862,7 +2883,46 @@ def _feed_url(path: str = "/feeds/google-merchant.xml") -> str:
     return f"{APP_URL}{path}"
 
 
-async def _generate_channel_feed(
+async def _generate_channel_feed(**params: Any) -> tuple:
+    """Cached feed: (payload, meta, skipped, error). Falls back to the last good copy if a rebuild fails."""
+    key = (params["shop"],) + tuple(sorted((k, v) for k, v in params.items() if k != "shop"))
+
+    def unpack(entry: Dict[str, Any]) -> tuple:
+        return gzip.decompress(entry["gz"]).decode("utf-8"), entry["meta"], entry["skipped"], None
+
+    def fresh() -> Optional[Dict[str, Any]]:
+        entry = _PAYLOAD_CACHE.get(key)
+        if entry and entry["fresh"] and time.time() - entry["ts"] < FEED_TTL_SECONDS:
+            return entry
+        return None
+
+    hit = fresh()
+    if hit:
+        return unpack(hit)
+    async with _feed_build_lock():
+        hit = fresh()
+        if hit:
+            return unpack(hit)
+        try:
+            payload, meta, skipped, error = await _build_channel_feed(**params)
+            if payload is not None and not (meta or {}).get("items_count"):
+                payload, error = None, "0 produse in feed"
+        except Exception as e:
+            payload, meta, skipped, error = None, None, None, f"Eroare la generare: {str(e)[:180]}"
+        if payload is None:
+            old = _PAYLOAD_CACHE.get(key)
+            if old and time.time() - old["ts"] < FEED_STALE_MAX_SECONDS:
+                print(f"[Feed] Rebuild failed, serving last good copy: {error}")
+                return unpack(old)
+            return None, None, None, error
+        gz = await asyncio.to_thread(gzip.compress, payload.encode("utf-8"), 5)
+        if key not in _PAYLOAD_CACHE and len(_PAYLOAD_CACHE) >= _PAYLOAD_CACHE_MAX:
+            _PAYLOAD_CACHE.pop(min(_PAYLOAD_CACHE, key=lambda k: _PAYLOAD_CACHE[k]["ts"]))
+        _PAYLOAD_CACHE[key] = {"ts": time.time(), "fresh": True, "gz": gz, "meta": meta, "skipped": skipped}
+        return payload, meta, skipped, None
+
+
+async def _build_channel_feed(
     *,
     shop: str,
     fmt: str,
@@ -2894,9 +2954,14 @@ async def _generate_channel_feed(
     price_coro = _load_pricing_cached(shop, country_code) if mkey not in ("EU",) else asyncio.sleep(0, result={})
     loc_coro = _load_location_inventory_cached(shop, location)
     translations, contextual_prices, loc_inv = await asyncio.gather(trans_coro, price_coro, loc_coro)
+    if mcfg["currency"] != "EUR" and not contextual_prices:
+        return None, None, None, f"Shopify nu a returnat prețurile în {mcfg['currency']}"
+    if eff_locale != "en" and not translations:
+        return None, None, None, f"Shopify nu a returnat traducerile ({eff_locale})"
 
     vcolors = db.get_visual_colors_map(shop) if hasattr(db, "get_visual_colors_map") else {}
-    items, skipped, meta = build_localized_feed_items(
+    items, skipped, meta = await asyncio.to_thread(
+        build_localized_feed_items,
         products,
         market=mkey,
         locale=eff_locale,
@@ -2916,7 +2981,8 @@ async def _generate_channel_feed(
         utm_medium=utm_medium,
         utm_campaign=utm_campaign,
     )
-    payload = render_feed_by_format(
+    payload = await asyncio.to_thread(
+        render_feed_by_format,
         fmt,
         items,
         store_name=BRAND_NAME,
