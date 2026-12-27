@@ -544,6 +544,7 @@ def build_localized_feed_items(
     utm_source: Optional[str] = None,
     utm_medium: Optional[str] = None,
     utm_campaign: Optional[str] = None,
+    viral_winner_handles: Optional[Sequence[str]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, str]], Dict[str, Any]]:
     """
     Build normalized, localized, market-priced variant items for any channel.
@@ -559,6 +560,7 @@ def build_localized_feed_items(
 
     inc_tags = _csv_tags_set(include_tags)
     exc_tags = _csv_tags_set(exclude_tags)
+    viral_handles = {str(h).strip().lower() for h in (viral_winner_handles or []) if str(h).strip()}
     vcolors = visual_colors or {}
     trans_map = translations or {}
     price_map = contextual_prices or {}
@@ -735,7 +737,11 @@ def build_localized_feed_items(
                 "custom_label_0": col_label,
                 "custom_label_1": _price_tier_label(price, currency),
                 "custom_label_2": "Kids" if age_group == "kids" else ("Women" if gender == "female" else ("Men" if gender == "male" else "All-Gender")),
-                "custom_label_3": "On Sale" if on_sale else "Full Price",
+                "custom_label_3": (
+                    "VIRAL_WINNER"
+                    if (str(p.get("handle") or "").strip().lower() in viral_handles or handle.lower() in viral_handles)
+                    else ("On Sale" if on_sale else "Full Price")
+                ),
                 "custom_label_4": (color or "Signature")[:100],
                 "_raw_price": price,
                 "_raw_currency": currency,

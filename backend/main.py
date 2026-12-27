@@ -2879,6 +2879,31 @@ async def _load_location_inventory_cached(shop: str, location: Optional[str]) ->
         return None
 
 
+_VIRAL_WINNER_HANDLES: List[str] = []
+
+
+class ViralWinnersSyncRequest(BaseModel):
+    handles: List[str] = []
+
+
+@app.get("/api/feeds/viral-winners")
+async def get_feed_viral_winners():
+    return {"ok": True, "handles": list(_VIRAL_WINNER_HANDLES), "count": len(_VIRAL_WINNER_HANDLES)}
+
+
+@app.post("/api/feeds/viral-winners")
+async def set_feed_viral_winners(req: ViralWinnersSyncRequest):
+    """Receives live organic viral winners from the Office (48h Viral Winner Engine) to tag custom_label_3='VIRAL_WINNER' across all 16 feeds."""
+    global _VIRAL_WINNER_HANDLES
+    cleaned = []
+    for h in (req.handles or []):
+        s = re.sub(r"[^a-z0-9\-]", "", str(h or "").strip().lower())
+        if s and s not in cleaned:
+            cleaned.append(s)
+    _VIRAL_WINNER_HANDLES = cleaned[:10]
+    return {"ok": True, "handles": list(_VIRAL_WINNER_HANDLES), "count": len(_VIRAL_WINNER_HANDLES)}
+
+
 def _feed_url(path: str = "/feeds/google-merchant.xml") -> str:
     return f"{APP_URL}{path}"
 
@@ -2980,6 +3005,7 @@ async def _build_channel_feed(
         utm_source=utm_source,
         utm_medium=utm_medium,
         utm_campaign=utm_campaign,
+        viral_winner_handles=_VIRAL_WINNER_HANDLES,
     )
     payload = await asyncio.to_thread(
         render_feed_by_format,
