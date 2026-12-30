@@ -41,6 +41,7 @@ from multi_channel_feed_engine import (
     render_feed_by_format,
     validate_feed_payload,
 )
+from google_shopping_overrides import apply_google_shopping_overrides
 from seo_optimizer import ProductSEOOptimizer
 from deliverability_checker import DeliverabilityChecker
 from store_watchdog import StoreWatchdogAgent
@@ -2964,6 +2965,7 @@ async def _build_channel_feed(
     utm_source: Optional[str] = None,
     utm_medium: Optional[str] = None,
     utm_campaign: Optional[str] = None,
+    google_shopping_catalog: bool = False,
 ) -> tuple:
     products, error = await load_feed_products(shop)
     if products is None:
@@ -3007,6 +3009,8 @@ async def _build_channel_feed(
         utm_campaign=utm_campaign,
         viral_winner_handles=_VIRAL_WINNER_HANDLES,
     )
+    if google_shopping_catalog and fmt == "xml":
+        items = apply_google_shopping_overrides(items, market=mkey, locale=eff_locale)
     payload = await asyncio.to_thread(
         render_feed_by_format,
         fmt,
@@ -3045,6 +3049,7 @@ async def get_google_merchant_feed(
     payload, _, _, error = await _generate_channel_feed(
         shop=clean,
         fmt="xml",
+        google_shopping_catalog=True,
         feed_title=f"Google Shopping ({market.upper()})",
         market=market,
         locale=locale,
@@ -3085,6 +3090,7 @@ async def get_google_shopping_market_feed(
     payload, _, _, error = await _generate_channel_feed(
         shop=clean,
         fmt="xml",
+        google_shopping_catalog=True,
         feed_title=f"Google Shopping {mkey} ({MARKET_CONFIGS[mkey]['label']})",
         market=mkey,
         locale=locale,
@@ -3402,6 +3408,7 @@ async def get_feeds_health(
         payload, meta, skipped, err = await _generate_channel_feed(
             shop=clean,
             fmt=preset["format"],
+            google_shopping_catalog=preset["channel"] == "google",
             feed_title=preset["name"],
             market=preset["market"],
             locale=preset["locale"],
