@@ -19,7 +19,7 @@ import httpx
 
 import database as db
 from auth_guard import (
-    AuthContext, require_auth, resolve_shop, normalize_shop, default_shop, verify_webhook_hmac,
+    AuthContext, require_auth, require_viral_sync_auth, resolve_shop, normalize_shop, default_shop, verify_webhook_hmac,
 )
 from shopify_auth import verify_hmac, build_install_url, exchange_code_for_token, public_app_url, fetch_client_credentials_token
 from shopify_api import ShopifyClient
@@ -2888,12 +2888,12 @@ class ViralWinnersSyncRequest(BaseModel):
 
 
 @app.get("/api/feeds/viral-winners")
-async def get_feed_viral_winners():
+async def get_feed_viral_winners(auth: AuthContext = Depends(require_viral_sync_auth)):
     return {"ok": True, "handles": list(_VIRAL_WINNER_HANDLES), "count": len(_VIRAL_WINNER_HANDLES)}
 
 
 @app.post("/api/feeds/viral-winners")
-async def set_feed_viral_winners(req: ViralWinnersSyncRequest):
+async def set_feed_viral_winners(req: ViralWinnersSyncRequest, auth: AuthContext = Depends(require_viral_sync_auth)):
     """Receives live organic viral winners from the Office (48h Viral Winner Engine) to tag custom_label_3='VIRAL_WINNER' across all 16 feeds."""
     global _VIRAL_WINNER_HANDLES
     cleaned = []
@@ -2901,7 +2901,13 @@ async def set_feed_viral_winners(req: ViralWinnersSyncRequest):
         s = re.sub(r"[^a-z0-9\-]", "", str(h or "").strip().lower())
         if s and s not in cleaned:
             cleaned.append(s)
-    _VIRAL_WINNER_HANDLES = cleaned[:10]
+    next_handles = cleaned[:10]
+    if next_handles != _VIRAL_WINNER_HANDLES:
+        _VIRAL_WINNER_HANDLES = next_handles
+        # Keep last-known-good payloads for outage fallback, but rebuild on the next fetch.
+        for cache_key, entry in _PAYLOAD_CACHE.items():
+            if cache_key[0] == default_shop():
+                entry["fresh"] = False
     return {"ok": True, "handles": list(_VIRAL_WINNER_HANDLES), "count": len(_VIRAL_WINNER_HANDLES)}
 
 

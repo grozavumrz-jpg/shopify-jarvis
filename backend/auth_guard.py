@@ -104,6 +104,18 @@ def _admin_key() -> str:
     return key if len(key) >= MIN_ADMIN_KEY_LEN else ""
 
 
+async def require_viral_sync_auth(request: Request) -> AuthContext:
+    """Only the existing owner credential or a dedicated viral-sync credential."""
+    scoped = os.getenv("JARVIS_VIRAL_SYNC_KEY", "")
+    supplied = request.headers.get("x-jarvis-viral-key", "")
+    if len(scoped) >= 32 and supplied and hmac.compare_digest(supplied.encode(), scoped.encode()):
+        return AuthContext(method="viral_sync", shop=default_shop())
+    auth = await require_auth(request)
+    if auth.shop and auth.shop != default_shop():
+        raise HTTPException(status_code=403, detail="shop_mismatch")
+    return auth
+
+
 async def require_auth(request: Request) -> AuthContext:
     """FastAPI dependency: 401 unless a valid admin key or Shopify session token is present."""
     admin_key = _admin_key()
